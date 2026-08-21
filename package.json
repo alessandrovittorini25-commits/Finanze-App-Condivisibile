@@ -1,0 +1,40 @@
+{
+  "name": "finanze",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1 --port 4400",
+    "telefono": "node scripts/dev-rete.mjs",
+    "build": "next build",
+    "start": "next start --hostname 127.0.0.1 --port 4400",
+    "lint": "eslint",
+    "icone": "node scripts/make-icons.mjs",
+    "crea-app": "node scripts/crea-app.mjs",
+    "avvio-automatico": "bash scripts/avvio-automatico.sh",
+    "niente-avvio-automatico": "bash scripts/avvio-automatico.sh spegni",
+    "avvia": "next start -H 127.0.0.1 --port 4400",
+    "verifica-catalogo": "node scripts/verifica-catalogo.mjs",
+    "solo-questo-mac": "printf '127.0.0.1\\n' > data/rete && ./scripts/servizio.sh stop && ./scripts/servizio.sh start",
+    "anche-dal-telefono": "printf '0.0.0.0\\n' > data/rete && ./scripts/servizio.sh stop && ./scripts/servizio.sh start",
+    "test": "node --test test/*.test.ts",
+    "privacy": "node scripts/verifica-privacy.mjs",
+    "smoke:vuoto": "node scripts/verifica-primo-avvio.mjs"
+  },
+  "dependencies": {
+    "next": "16.2.12",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "recharts": "^3.10.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^24.13.3",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9",
+    "eslint-config-next": "16.2.12",
+    "tailwindcss": "^4",
+    "typescript": "^5"
+  }
+}
