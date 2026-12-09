@@ -105,6 +105,42 @@ CREATE TABLE IF NOT EXISTS bank_inbox (
   created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
+-- I movimenti della banca che hai **rifiutato**: cancellati da Movimenti o
+-- scartati dall'elenco in arrivo. Senza questa tabella tornavano al controllo
+-- successivo, perché «già registrato» si leggeva dai movimenti esistenti:
+-- cancellato il movimento, per la banca era roba nuova e l'app lo riproponeva
+-- — o se lo registrava da sola. Si torna indietro solo se lo dici tu.
+CREATE TABLE IF NOT EXISTS bank_scartati (
+  riferimento TEXT    PRIMARY KEY,
+  data        TEXT    NOT NULL DEFAULT '',
+  descrizione TEXT    NOT NULL DEFAULT '',
+  centesimi   INTEGER NOT NULL DEFAULT 0,
+  -- Perché è fuori: «cancellato» da Movimenti, «scartato» dall'elenco.
+  motivo      TEXT    NOT NULL DEFAULT '',
+  created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Quale rimborso ha restituito quale acquisto. Un rimborso può coprire più
+-- addebiti (un ordine spezzato), e un acquisto può ricevere più rimborsi (un
+-- ordine reso un pezzo alla volta): per questo è una tabella e non una colonna.
+-- Cancellato uno dei due movimenti, il collegamento sparisce con lui.
+CREATE TABLE IF NOT EXISTS rimborsi_collegati (
+  rimborso_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+  acquisto_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+  -- 1 se l'ha trovato l'app da sola, 0 se l'hai collegato tu.
+  automatico  INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (rimborso_id, acquisto_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rimborsi_acquisto ON rimborsi_collegati(acquisto_id);
+
+-- I rimborsi che hai scollegato a mano: l'app non deve ricollegarli da sola
+-- al giro dopo. Sono i rimborsi veri di soldi prestati, o un abbinamento che
+-- avevi visto sbagliato.
+CREATE TABLE IF NOT EXISTS rimborsi_liberi (
+  rimborso_id INTEGER PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE
+);
+
 -- Le spese scritte al bot di Telegram, in attesa di conferma. Vanno salvate
 -- appena lette: Telegram le consegna una volta sola, quindi mostrarle e basta
 -- vorrebbe dire perderle se non confermi subito.
@@ -265,6 +301,16 @@ function migra(db: DatabaseSync) {
     db.exec("ALTER TABLE assets ADD COLUMN classe TEXT NOT NULL DEFAULT ''");
   }
 
+  // La categoria dell'altro verso che descrive la stessa attività: i soldi prestati
+  // agli amici con quelli che tornano. Senza, il Riepilogo mostra il lordo e spaventa per una cifra che
+  // non è quella vera.
+  const colCat = (db.prepare("PRAGMA table_info(categories)").all() as Array<{ name: string }>).map(
+    (c) => c.name,
+  );
+  if (!colCat.includes("opposta_id")) {
+    db.exec("ALTER TABLE categories ADD COLUMN opposta_id INTEGER");
+  }
+
   // I movimenti nati da una ricorrenza si riconoscono: così l'app non li crea
   // due volte e si può risalire alla regola che li ha generati.
   const colTx = (db.prepare("PRAGMA table_info(transactions)").all() as Array<{ name: string }>).map(
@@ -323,6 +369,98 @@ function migra(db: DatabaseSync) {
     db.exec("CREATE INDEX IF NOT EXISTS idx_tx_bankref ON transactions(bank_ref)");
   }
 
+  // «Questo l'ho corretto io, non toccarlo». Di norma, se la banca rivede un
+  // addebito, l'app si allinea a lei: è giusto, perché su quanto è stato
+  // addebitato la banca è la fonte. Ma quando sei tu a sapere come stanno le
+  // cose, l'allineamento automatico diventa un movimento che si rimette
+  // ogni volta come gli pare. Con questo a 1 il movimento è tuo e basta.
+  if (!colTx.includes("bloccato")) {
+    db.exec("ALTER TABLE transactions ADD COLUMN bloccato INTEGER NOT NULL DEFAULT 0");
+  }
+
+  // Da dove viene un acquisto importato da fuori — oggi Kraken —, per non
+  // importarlo due volte. Vuoto per tutto quello che scrivi a mano.
+  const colScambi = (db.prepare("PRAGMA table_info(trades)").all() as Array<{ name: string }>).map(
+    (c) => c.name,
+  );
+  // Un regalo ricevuto, non comprato: le ricompense di Kraken. Si dice a
+  // parte in «quanto ti è costato», perché quei soldi non li hai messi tu.
+  if (!colScambi.includes("ricompensa")) {
+    db.exec("ALTER TABLE trades ADD COLUMN ricompensa INTEGER NOT NULL DEFAULT 0");
+    db.exec("UPDATE trades SET ricompensa = 1 WHERE note LIKE 'Ricompensa Kraken%'");
+  }
+  if (!colScambi.includes("rif_esterno")) {
+    db.exec("ALTER TABLE trades ADD COLUMN rif_esterno TEXT NOT NULL DEFAULT ''");
+  }
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_rif ON trades(rif_esterno) WHERE rif_esterno <> ''",
+  );
+
+  // Quanto di ogni rimborso va a ciascun acquisto che restituisce. Se copre
+  // tutto il gruppo, ognuno torna intero; se ne copre una parte, si divide in
+  // proporzione, e i centesimi dell'arrotondamento li prende l'acquisto più
+  // grande: così la somma delle quote è **esattamente** il rimborso, e il
+  // risparmio del mese non si sposta di un centesimo.
+  db.exec("DROP VIEW IF EXISTS consumi_netti");
+  db.exec("DROP VIEW IF EXISTS rimborsi_quote");
+  db.exec(`
+    CREATE VIEW rimborsi_quote AS
+    WITH gruppi AS (
+      SELECT rc.rimborso_id AS rid, rc.acquisto_id AS aid, a.category_id AS cat,
+             a.amount_cents AS aamt, r.amount_cents AS ramt,
+             SUM(a.amount_cents) OVER (PARTITION BY rc.rimborso_id) AS tot,
+             ROW_NUMBER() OVER (PARTITION BY rc.rimborso_id ORDER BY a.amount_cents DESC, a.id) AS pos
+        FROM rimborsi_collegati rc
+        JOIN transactions a ON a.id = rc.acquisto_id
+        JOIN transactions r ON r.id = rc.rimborso_id
+    ),
+    arrotondate AS (
+      SELECT *, CAST(ROUND(ramt * 1.0 * aamt / tot) AS INTEGER) AS q FROM gruppi
+    )
+    SELECT rid, aid, cat,
+           CASE WHEN pos = 1 THEN ramt - (SUM(q) OVER (PARTITION BY rid) - q) ELSE q END AS quota
+      FROM arrotondate
+  `);
+
+  // La vista da cui leggono **tutte** le somme di entrate e uscite. Rifatta a
+  // ogni avvio, così una modifica alla regola arriva ovunque insieme.
+  //
+  // Un rimborso collegato non è un'entrata — non hai guadagnato niente, ti sono
+  // tornati i tuoi soldi — ma una spesa in meno, **nel mese dell'acquisto** e
+  // nella sua categoria: Massimo Dutti comprato a novembre e reso a dicembre
+  // fa zero a novembre, e dicembre non ne sa niente. Prima stava nel mese in
+  // cui tornava, e dicembre si ritrovava 544 € di uscite in meno che non
+  // c'entravano: «questo mese non ho speso 544 €». Il prezzo è che un mese
+  // già passato cambia quando arriva un rimborso in ritardo; ma è il numero
+  // vero di quanto hai speso quel mese.
+  db.exec(`
+    CREATE VIEW consumi_netti AS
+    SELECT t.id, t.kind, t.date, t.category_id, t.account_id, t.note,
+           t.transfer_id, t.investment_trade_id, t.amount_cents
+      FROM transactions t
+     WHERE NOT EXISTS (SELECT 1 FROM rimborsi_collegati rc WHERE rc.rimborso_id = t.id)
+    UNION ALL
+    SELECT r.id, 'expense', a.date, q.cat, r.account_id, r.note,
+           NULL, NULL, -q.quota
+      FROM rimborsi_quote q
+      JOIN transactions r ON r.id = q.rid
+      JOIN transactions a ON a.id = q.aid
+  `);
+
+  // Come riconoscere un bonifico che va verso questo conto: l'IBAN quando la
+  // banca lo dichiara, una parola nella causale quando non lo fa. Serve ai
+  // conti fuori dalle banche collegate — Kraken — dove i soldi arrivano con un
+  // bonifico intestato a te, che l'app leggeva come una spesa.
+  const colConti = (db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name: string }>).map(
+    (c) => c.name,
+  );
+  if (!colConti.includes("iban")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN iban TEXT NOT NULL DEFAULT ''");
+  }
+  if (!colConti.includes("riconosci")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN riconosci TEXT NOT NULL DEFAULT ''");
+  }
+
   // Lo storico serviva solo agli investimenti; per disegnare il patrimonio
   // serve anche quanto c'era sui conti quel giorno.
   const colSnap = (db.prepare("PRAGMA table_info(snapshots)").all() as Array<{ name: string }>).map(
@@ -370,6 +508,9 @@ function bootstrap(db: DatabaseSync) {
     for (const [name, kind, icon, color] of DEFAULT_CATEGORIES) stmt.run(name, kind, icon, color);
   }
 
+  // I conti no: al primo avvio l'archivio è vuoto e ognuno crea i suoi da
+  // Impostazioni, con i nomi e i saldi veri. Un conto inventato da togliere
+  // sarebbe solo il primo passo sbagliato.
 }
 
 // In sviluppo Next ricarica i moduli a ogni modifica: teniamo una sola
@@ -379,6 +520,13 @@ const globalForDb = globalThis as unknown as { __finanzeDb?: DatabaseSync };
 export function getDb(): DatabaseSync {
   if (!globalForDb.__finanzeDb) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
+    // La cartella dei dati la apre solo il tuo utente del Mac: dentro ci sono
+    // i conti, le chiavi di Kraken e della banca, il token di Telegram.
+    try {
+      fs.chmodSync(DATA_DIR, 0o700);
+    } catch {
+      /* cartella di qualcun altro o disco che non lo permette: si va avanti */
+    }
     const db = new DatabaseSync(DB_PATH);
     bootstrap(db);
     globalForDb.__finanzeDb = db;
@@ -417,6 +565,32 @@ export function setSetting(key: string, value: string) {
     key,
     value,
   );
+}
+
+/**
+ * Travasa nel file principale tutto quello che sta nel registro di scrittura
+ * (il file `-wal`) e lo azzera.
+ *
+ * In modalità WAL le scritture recenti vivono accanto al database, non dentro:
+ * SQLite ricicla quel file invece di accorciarlo, così resta al suo massimo
+ * storico — qui era arrivato a 4 MB contro 200 KB di database. Non è un guasto,
+ * ma significa che **copiare a mano `finanze.db` non copia tutto**, e quella è
+ * la cosa che viene istintiva a chiunque voglia farsi un backup.
+ *
+ * Dopo questo, il file principale è completo e aggiornato da solo.
+ *
+ * Non c'è niente da rimediare se non riesce: se qualcun altro sta leggendo in
+ * quel momento, SQLite risponde «occupato» e si riprova domani.
+ */
+export function compattaRegistro(): { fatto: boolean } {
+  try {
+    const r = getDb().prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+      | { busy?: number }
+      | undefined;
+    return { fatto: r?.busy === 0 };
+  } catch {
+    return { fatto: false };
+  }
 }
 
 export { DB_PATH, DATA_DIR };

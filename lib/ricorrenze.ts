@@ -2,6 +2,7 @@ import { aggiungiPeriodi, alMese, prossimaScadenza } from "./cadenze";
 import { all, run } from "./db";
 import { todayIso } from "./money";
 import type { Recurring, RecurringRow } from "./types";
+import { dorme } from "./dormienti";
 
 /**
  * Pagamenti che tornano da soli: rate, abbonamenti, affitto, stipendio.
@@ -17,6 +18,10 @@ const MAX_ARRETRATI = 60; // se la data di partenza è molto vecchia, non ne cre
  * regola avanza: ripassarci sopra due volte non lo duplica.
  */
 export function applicaRicorrenze(oggi = todayIso()): number {
+  // Sezione in pausa: le regole restano scritte, ma non generano movimenti.
+  // Una cosa messa via non deve continuare a toccare i conti di nascosto.
+  if (dorme("ricorrenze")) return 0;
+
   const regole = all<Recurring>("SELECT * FROM recurring WHERE active = 1");
   let creati = 0;
 

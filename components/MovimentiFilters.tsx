@@ -1,6 +1,6 @@
 "use client";
 
-import { useOptimistic, useRef, useTransition } from "react";
+import { useRef, useState, useTransition } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { currentMonth, monthLabel, prossimoMese } from "@/lib/money";
 import type { Account, Category } from "@/lib/types";
@@ -25,18 +25,46 @@ export default function MovimentiFilters({
   const conto = params.get("conto") ?? "";
   const cerca = params.get("cerca") ?? "";
 
-  const [meseVisibile, mostraMese] = useOptimistic(
-    mese,
-    (_corrente: string, destinazione: string) => destinazione,
-  );
-  const intenzione = useRef<{ partenza: string; destinazione: string } | null>(null);
+  /**
+   * Il mese da mostrare **subito**, prima che il server risponda.
+   *
+   * Cambiare mese è una navigazione vera: senza questo, premi la freccia e
+   * l'intestazione non si muove finché la pagina nuova non è pronta. Sembra che
+   * il pulsante non abbia funzionato, quindi lo premi di nuovo, e ogni pressione
+   * accoda un'altra navigazione: da lì l'impressione che si sia bloccato tutto.
+   */
+  const [atteso, setAtteso] = useState<string | null>(null);
+
+  // Arrivata la pagina nuova, la verità torna a essere quella dell'indirizzo.
+  // Si sistema qui, durante il disegno, e non in un effetto: con l'effetto
+  // ogni cambio di mese costava un ridisegno in più, prima col mese vecchio e
+  // poi con quello giusto — proprio il pezzo che deve sembrare istantaneo.
+  const [meseVisto, setMeseVisto] = useState(mese);
+  if (meseVisto !== mese) {
+    setMeseVisto(mese);
+    setAtteso(null);
+  }
+
+  /**
+   * Dove siamo arrivati a forza di frecce, anche se React non ha ancora
+   * ridisegnato. Serve perché tre pressioni rapide devono tornare indietro di
+   * **tre** mesi: leggendo lo stato — che dentro la stessa raffica di click è
+   * ancora quello vecchio — si tornava indietro di uno solo.
+   *
+   * Si ricorda anche da quale mese era partita la raffica: arrivata la pagina
+   * nuova, l'indirizzo cambia e una raffica vecchia non vale più.
+   */
+  const intenzione = useRef<{ da: string; a: string } | null>(null);
+
+  const meseVisibile = atteso ?? mese;
   const tuttiIMesi = meseVisibile === "tutti";
 
   function spostaMese(passo: number) {
-    const precedente =
-      intenzione.current?.partenza === mese ? intenzione.current.destinazione : null;
-    const nuovo = prossimoMese(precedente, meseVisibile, passo);
-    intenzione.current = { partenza: mese, destinazione: nuovo };
+    // La regola sta in `prossimoMese`, in `lib/money.ts`, dove si può provare
+    // senza un browser: è il pezzo dove è facile sbagliare.
+    const finora = intenzione.current?.da === mese ? intenzione.current.a : null;
+    const nuovo = prossimoMese(finora, meseVisibile, passo);
+    intenzione.current = { da: mese, a: nuovo };
     update({ mese: nuovo });
   }
 
@@ -46,13 +74,11 @@ export default function MovimentiFilters({
       if (v === null || v === "") next.delete(k);
       else next.set(k, v);
     }
+    if ("mese" in patch) setAtteso(patch.mese ?? currentMonth());
     const qs = next.toString();
     // Dentro una transizione: React tiene la pagina vecchia visibile e ci dà
     // `pending`, invece di lasciare l'interfaccia muta durante l'attesa.
-    start(() => {
-      if ("mese" in patch) mostraMese(patch.mese ?? currentMonth());
-      router.push(qs ? `/movimenti?${qs}` : "/movimenti", { scroll: false });
-    });
+    start(() => router.push(qs ? `/movimenti?${qs}` : "/movimenti", { scroll: false }));
   }
 
   const visibili = categories.filter((c) => !tipo || c.kind === tipo);
@@ -90,10 +116,7 @@ export default function MovimentiFilters({
         </button>
 
         <button
-          onClick={() => {
-            intenzione.current = null;
-            update({ mese: tuttiIMesi ? null : "tutti" });
-          }}
+          onClick={() => update({ mese: tuttiIMesi ? null : "tutti" })}
           className="chip"
           data-active={tuttiIMesi}
         >

@@ -1,10 +1,15 @@
 {
   "compilerOptions": {
-    "target": "ES2017",
+    "target": "ES2018",
     "lib": ["dom", "dom.iterable", "esnext"],
     "allowJs": true,
     "skipLibCheck": true,
     "strict": true,
+    // Un import non usato diventa un errore. Sembra pedanteria e invece è una
+    // rete: i comandi del bot erano importati ma la riga che li chiamava non
+    // era mai stata inserita — il controllo dei tipi passava, e il bot
+    // ignorava ogni comando in silenzio.
+    "noUnusedLocals": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "esModuleInterop": true,
@@ -31,5 +36,5 @@
     ".next/dev/types/**/*.ts",
     "**/*.mts"
   ],
-  "exclude": ["node_modules"]
+  "exclude": ["node_modules", "data"]
 }

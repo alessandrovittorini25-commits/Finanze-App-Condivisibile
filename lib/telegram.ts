@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DATA_DIR } from "./db";
+import { MESSAGGIO_AIUTO, interpretaComando, messaggioApri } from "./comandi";
 import { type ContoNominabile, interpreta } from "./frasi";
+import { indirizziPerIlTelefono } from "./rete";
 
 /**
  * Il bot di Telegram a cui scrivere le spese al volo.
@@ -69,7 +71,12 @@ export function spegniTelegram() {
  */
 const ATTESA_MASSIMA = 8000;
 
-async function api<T>(token: string, metodo: string, corpo?: unknown): Promise<T> {
+async function api<T>(
+  token: string,
+  metodo: string,
+  corpo?: unknown,
+  attesaMs = ATTESA_MASSIMA,
+): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${API}/bot${token}/${metodo}`, {
@@ -77,7 +84,7 @@ async function api<T>(token: string, metodo: string, corpo?: unknown): Promise<T
       headers: corpo ? { "Content-Type": "application/json" } : undefined,
       body: corpo ? JSON.stringify(corpo) : undefined,
       cache: "no-store",
-      signal: AbortSignal.timeout(ATTESA_MASSIMA),
+      signal: AbortSignal.timeout(attesaMs),
     });
   } catch {
     throw new ErroreTelegram("Telegram non risponde. Controlla la connessione.");
@@ -161,19 +168,37 @@ const ISTRUZIONI =
  * Ignora chiunque non sia la conversazione autorizzata: il bot ha un nome
  * pubblico e chiunque potrebbe scrivergli.
  */
-export async function leggiMessaggi(conti: ContoNominabile[] = []): Promise<SpesaScritta[]> {
+/**
+ * `attesaSec` è l'**attesa lunga** di Telegram: con 0 la richiesta torna
+ * subito, con 25 resta aperta fino a venticinque secondi e si chiude
+ * nell'istante in cui arriva un messaggio.
+ *
+ * Serve ai comandi. Con il solo giro del motore ogni cinque minuti, scrivere
+ * `/apri` e aspettare fino a cinque minuti la risposta è indistinguibile da un
+ * bot rotto. Con l'attesa lunga la risposta arriva subito e le richieste
+ * verso Telegram sono **meno**, non di più.
+ */
+export async function leggiMessaggi(
+  conti: ContoNominabile[] = [],
+  attesaSec = 0,
+): Promise<SpesaScritta[]> {
   const c = leggiConfig();
   if (!c) return [];
 
   const aggiornamenti = await api<Aggiornamento[]>(
     c.token,
-    `getUpdates?offset=${c.offset}&timeout=0&allowed_updates=["message"]`,
+    `getUpdates?offset=${c.offset}&timeout=${attesaSec}&allowed_updates=["message"]`,
+    undefined,
+    // Il client deve aspettare più a lungo del server, altrimenti taglia la
+    // richiesta proprio mentre Telegram la sta ancora tenendo aperta.
+    attesaSec > 0 ? attesaSec * 1000 + 10_000 : ATTESA_MASSIMA,
   );
   if (aggiornamenti.length === 0) return [];
 
   let chatId = c.chatId;
   const fuori: number[] = [];
   const spese: SpesaScritta[] = [];
+  const risposte: string[] = [];
 
   for (const a of aggiornamenti) {
     const m = a.message;
@@ -187,6 +212,19 @@ export async function leggiMessaggi(conti: ContoNominabile[] = []): Promise<Spes
     }
 
     const testo = m.text.trim();
+
+    // I comandi non sono spese: si risponde e si passa oltre. Quelli che non
+    // conosciamo restano ignorati come prima — meglio zitti che registrare
+    // «/boh» come se fosse un movimento.
+    const comando = interpretaComando(testo);
+    if (comando === "apri") {
+      risposte.push(messaggioApri(indirizziPerIlTelefono()));
+      continue;
+    }
+    if (comando === "aiuto") {
+      risposte.push(MESSAGGIO_AIUTO);
+      continue;
+    }
     if (testo.startsWith("/")) continue;
 
     const letto = interpreta(testo, conti);
@@ -210,6 +248,17 @@ export async function leggiMessaggi(conti: ContoNominabile[] = []): Promise<Spes
 
   if (fuori.length > 0) {
     console.warn(`Telegram: ignorati ${fuori.length} messaggi da conversazioni non autorizzate.`);
+  }
+
+  // Le risposte partono **dopo** aver salvato l'offset: se l'invio fallisce si
+  // perde la risposta, non il messaggio, e non si finisce a rispondere in
+  // eterno allo stesso comando.
+  for (const r of risposte) {
+    try {
+      await scrivi(r);
+    } catch {
+      /* rete giù: pazienza, il comando si può ridare */
+    }
   }
 
   // Se è il primo contatto, spieghiamo come si usa.

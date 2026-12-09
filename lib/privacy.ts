@@ -7,6 +7,8 @@ const fileSensibile = /\.(db|sqlite|sqlite3|pem|key|p12|pfx|backup|crt|cer|cert)
 const percorsoMac = /\/Users\/[A-Za-z0-9._-]+\//;
 const email = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 const iban = /\bIT[0-9]{2}[A-Z][0-9A-Z]{22}\b/;
+/** L'IBAN di esempio delle guide bancarie italiane: nei test è ammesso. */
+const IBAN_DI_ESEMPIO = "IT60X0542811101000000123456";
 const wallet = /\bbc1[ac-hj-np-z02-9]{20,}\b/i;
 const githubToken = new RegExp("gh" + "[pousr]_[A-Za-z0-9]{30,}");
 const githubFineGrainedToken = new RegExp("github_pat_" + "[A-Za-z0-9_]{20,}");
@@ -32,7 +34,7 @@ export function problemiPrivacy(
     const content = file.content;
     if (percorsoMac.test(content)) result.push({ path, type: "percorso-personale" });
     if (email.test(content)) result.push({ path, type: "email" });
-    if (iban.test(content)) result.push({ path, type: "iban" });
+    if (iban.test(content.replaceAll(IBAN_DI_ESEMPIO, ""))) result.push({ path, type: "iban" });
     if (wallet.test(content)) result.push({ path, type: "wallet" });
     if (
       githubToken.test(content) ||

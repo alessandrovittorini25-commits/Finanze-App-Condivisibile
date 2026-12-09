@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import { deleteTransaction, deleteTransfer } from "@/lib/actions";
 import { fmtCents, fmtDate } from "@/lib/money";
 import type { Account, Category, TransactionRow } from "@/lib/types";
+import RimborsoDi from "./RimborsoDi";
 import TransactionForm from "./TransactionForm";
 import { DeleteButton, Empty, Modal } from "./ui";
 
@@ -48,10 +49,12 @@ export default function TransactionList({
     <>
       <div className="space-y-4">
         {groups.map(([date, rows]) => {
-          const dayTotal = rows.reduce(
-            (s, t) => s + (t.kind === "income" ? t.amount_cents : -t.amount_cents),
-            0,
-          );
+          // Solo quello che è entrato o uscito davvero: un giroconto o un
+          // investimento non sono spese, e sommati qui facevano sembrare un
+          // giorno con un acquisto di bitcoin un giorno di spese.
+          const dayTotal = rows
+            .filter((t) => !t.transfer_id && !t.investment_trade_id)
+            .reduce((s, t) => s + (t.kind === "income" ? t.amount_cents : -t.amount_cents), 0);
           return (
             <div key={date}>
               <div className="mb-1.5 flex items-baseline justify-between px-1">
@@ -97,13 +100,33 @@ export default function TransactionList({
                           {t.note || t.category_name || "Movimento"}
                         </span>
                         <span className="block truncate text-[12.5px] text-muted">
+                          {/* «Non è una spesa» in testa: è la cosa da sapere, e
+                              in coda sul telefono verrebbe tagliata. */}
                           {t.investment_trade_id
-                            ? `Investimento · pagato da ${t.account_name ?? "un conto"}`
+                            ? t.investment_ricompensa
+                              ? `(fuori dai totali) la ricompensa è diventata ${t.investment_symbol ?? "crypto"}`
+                              : `(fuori dai totali) investimento da ${t.account_name ?? "un conto"}`
                             : t.transfer_id
-                            ? `Giroconto · ${t.kind === "income" ? "arrivati su" : "usciti da"} ${
+                            ? `(fuori dai totali) giroconto, ${t.kind === "income" ? "arrivati su" : "usciti da"} ${
                                 t.account_name ?? "un conto"
                               }`
-                            : [t.note ? t.category_name : null, t.account_name]
+                            : [
+                                // Un reso si vede da tutte e due le parti, e
+                                // **in testa**: in coda, sul telefono, la riga
+                                // viene tagliata proprio lì e non si legge.
+                                t.rimborsato_cents > 0
+                                  ? t.rimborsato_cents >= t.amount_cents
+                                    ? "↩ reso"
+                                    : `↩ resi ${fmtCents(t.rimborsato_cents)}`
+                                  : null,
+                                t.rimborso_collegato ? "↩ reso: toglie la spesa nel mese dell'acquisto" : null,
+                                // Si vede a occhio quali movimenti hai messo al
+                                // riparo: senza, «la banca non lo tocca» sarebbe
+                                // una cosa decisa una volta e poi invisibile.
+                                t.bloccato ? "🔒 tuo" : null,
+                                t.note ? t.category_name : null,
+                                t.account_name,
+                              ]
                                 .filter(Boolean)
                                 .join(" · ") || "Senza categoria"}
                         </span>
@@ -111,7 +134,13 @@ export default function TransactionList({
 
                       <span
                         className={`tabular shrink-0 text-[15px] font-bold ${
-                          t.kind === "income" ? "up" : ""
+                          // Grigio quello che non è né spesa né guadagno: soldi
+                          // che restano tuoi, solo spostati o diventati titoli.
+                          t.transfer_id || t.investment_trade_id
+                            ? "text-muted"
+                            : t.kind === "income"
+                              ? "up"
+                              : ""
                         }`}
                       >
                         {fmtCents(t.kind === "income" ? t.amount_cents : -t.amount_cents, {
@@ -185,6 +214,11 @@ export default function TransactionList({
                 initial={editing}
                 onDone={() => setEditing(null)}
               />
+              {/* Solo per le entrate: è lì che arriva un reso. La chiave
+                  rifà il riquadro se apri un altro movimento. */}
+              {editing.kind === "income" && (
+                <RimborsoDi key={editing.id} id={editing.id} importo={editing.amount_cents} />
+              )}
               <div className="flex justify-end border-t pt-3">
                 <DeleteButton
                   label="Elimina movimento"

@@ -386,6 +386,8 @@ export type MovimentoBanca = {
    * rari casi l'operazione viene annullata.
    */
   sospeso: boolean;
+  /** L'IBAN a cui sono andati i soldi, se la banca lo dice. Vuoto altrimenti. */
+  ibanDestinatario: string;
 };
 
 type MovimentoApi = {
@@ -397,6 +399,7 @@ type MovimentoApi = {
   value_date?: string;
   transaction_date?: string;
   creditor?: { name?: string };
+  creditor_account?: { iban?: string | null } | null;
   debtor?: { name?: string };
   remittance_information?: string[];
   note?: string;
@@ -472,6 +475,9 @@ export async function movimentiConto(uid: string, dal: string): Promise<Moviment
         descrizione: descrizione(m),
         centesimi: cent,
         sospeso,
+        // Non tutte le banche lo mandano (Buddybank no), ma quando c'è è
+        // l'unico modo sicuro di sapere dove sono andati i soldi.
+        ibanDestinatario: m.creditor_account?.iban ?? "",
       });
     }
 

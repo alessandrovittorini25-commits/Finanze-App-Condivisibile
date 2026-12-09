@@ -1,11 +1,7 @@
+import { cellaCsv } from "@/lib/csv";
 import { sbloccato } from "@/lib/blocco";
 import { todayIso } from "@/lib/money";
 import { getTransactions } from "@/lib/queries";
-
-function csvCell(value: string | number) {
-  const s = String(value);
-  return /[";\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
 
 /**
  * Esporta i movimenti in CSV per aprirli con Excel o Numbers.
@@ -27,7 +23,7 @@ export async function GET() {
       t.account_name ?? "",
       t.note,
     ]
-      .map(csvCell)
+      .map(cellaCsv)
       .join(";"),
   );
 

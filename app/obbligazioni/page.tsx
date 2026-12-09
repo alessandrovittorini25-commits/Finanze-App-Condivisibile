@@ -1,15 +1,23 @@
 import PianoObbligazioni from "@/components/PianoObbligazioni";
+import SezioneDormiente from "@/components/SezioneDormiente";
 import Spiegazione from "@/components/Spiegazione";
 import { proteggi } from "@/lib/blocco";
 import { getSoldiFermi } from "@/lib/liquidita";
 import { fmtCents, todayIso } from "@/lib/money";
 import { BOLLO_CONTO_EUR, LOTTO_MINIMO_CENTS } from "@/lib/obbligazioni";
 import { applicaRicorrenze } from "@/lib/ricorrenze";
+import { dorme } from "@/lib/dormienti";
+import { sezioneDi } from "@/lib/sezioni";
 
 export const dynamic = "force-dynamic";
 
 export default async function Obbligazioni() {
   await proteggi();
+
+  if (dorme("obbligazioni")) {
+    const s = sezioneDi("obbligazioni");
+    if (s) return <SezioneDormiente nome={s.nome} titolo={s.titolo} aCosaServe={s.aCosaServe} />;
+  }
 
   // Le scadenze arrivate diventano movimenti prima di guardare la liquidità:
   // se l'affitto di oggi non è ancora uscito, i soldi fermi sembrano di più.

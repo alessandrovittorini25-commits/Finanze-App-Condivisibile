@@ -311,19 +311,64 @@ export type RegolaImparata = { parola: string; categoryId: number };
 /**
  * Estrae la parola che identifica un movimento: la più lunga fatta di lettere,
  * saltando le sigle bancarie che si ripetono ovunque e non dicono nulla.
+ *
+ * Il difetto che ha portato alle regole qui sotto: la parola scelta era spesso
+ * **uguale per tutti i movimenti di un conto**. Su Buddybank «mastercard» (c'è in
+ * ogni pagamento con la carta), su Revolut «mario» (il tuo nome, in fondo a
+ * ogni riga). Una correzione su un negozio diventava così la regola per tutti:
+ * l'ultima categoria che avevi scelto, e un giroconto da 1.000 € verso Revolut
+ * è finito da solo in «Spesa / Supermercato».
  */
 const RUMORE = new Set([
   "pagamento", "pagamenti", "acquisto", "acquisti", "carta", "bancomat", "pos", "pos.",
   "addebito", "accredito", "bonifico", "sepa", "operazione", "data", "ore", "del",
   "con", "per", "presso", "spa", "srl", "italia", "italy", "www", "com", "eur",
   "disposizione", "ordinante", "beneficiario", "causale", "prelievo", "contanti",
+  // Il circuito della carta e il modo di pagare: ci sono in ogni pagamento.
+  "mastercard", "visa", "maestro", "commerce", "contactless", "apple pay",
+  // Parole dei bonifici e degli addebiti che non dicono a chi vanno i soldi.
+  "istantaneo", "istantanea", "instant", "banca", "alle", "dalle", "inviato", "ricevuto", "payment", "from", "incasso",
+  "mandato", "comm", "serv", "europe", "paypal", "sarl", "transfer", "refund",
+  "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto",
+  "settembre", "ottobre", "novembre", "dicembre",
 ]);
 
-export function chiaveDescrizione(descrizione: string): string | null {
-  const token = descrizione
+/** Le parole di un nome: «Mario Rossi Bianchi» → mario, rossi, bianchi. */
+export function paroleDelNome(nomi: string[]): Set<string> {
+  const fuori = new Set<string>();
+  for (const n of nomi) for (const t of String(n ?? "").toLowerCase().split(/[^a-zà-ù]+/)) if (t.length >= 4) fuori.add(t);
+  return fuori;
+}
+
+/**
+ * La parte della descrizione che nomina il negozio.
+ *
+ * Buddybank scrive tutto in una riga e mette il negozio in fondo, dopo
+ * l'importo, seguito dalla città: «… DI EUR 9,00 MACELLERIA CENTRALE ROMA».
+ * La città va tolta, altrimenti ogni negozio di Roma è lo stesso negozio.
+ */
+function parteDelNegozio(descrizione: string): string {
+  const buddy = descrizione.match(/\bDI EUR [\d.,]+\s+(.+)$/i);
+  if (buddy) {
+    const parole = buddy[1].trim().split(/\s+/);
+    return parole.length >= 2 ? parole.slice(0, -1).join(" ") : parole.join(" ");
+  }
+  return descrizione;
+}
+
+/** Un codice d'ordine o un identificativo («B07ya4c44»), non un nome. */
+function eUnCodice(t: string): boolean {
+  const cifre = (t.match(/\d/g) ?? []).length;
+  return cifre / t.length >= 0.3;
+}
+
+export function chiaveDescrizione(descrizione: string, propri: Set<string> = new Set()): string | null {
+  const token = parteDelNegozio(descrizione)
     .toLowerCase()
     .split(/[^a-zà-ù0-9]+/)
-    .filter((t) => t.length >= 4 && !RUMORE.has(t) && !/^\d+$/.test(t));
+    .filter(
+      (t) => t.length >= 4 && !RUMORE.has(t) && !/^\d+$/.test(t) && !eUnCodice(t) && !propri.has(t),
+    );
   if (token.length === 0) return null;
   return token.sort((a, b) => b.length - a.length)[0];
 }
@@ -350,8 +395,9 @@ export function indovinaConFonte(
   entrata: boolean,
   categorie: Category[],
   imparate: RegolaImparata[],
+  propri: Set<string> = new Set(),
 ): Indovinato {
-  const chiave = chiaveDescrizione(descrizione);
+  const chiave = chiaveDescrizione(descrizione, propri);
   if (chiave) {
     const regola = imparate.find((r) => r.parola === chiave);
     const c = regola && categorie.find((x) => x.id === regola.categoryId);
@@ -379,8 +425,9 @@ export function indovinaCategoria(
   entrata: boolean,
   categorie: Category[],
   imparate: RegolaImparata[],
+  propri: Set<string> = new Set(),
 ): number | null {
-  return indovinaConFonte(descrizione, entrata, categorie, imparate).categoryId;
+  return indovinaConFonte(descrizione, entrata, categorie, imparate, propri).categoryId;
 }
 
 /* -------------------------------------------------------------- preparazione */

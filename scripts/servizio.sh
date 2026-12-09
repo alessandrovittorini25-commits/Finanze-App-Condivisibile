@@ -83,8 +83,10 @@ avvia_server() {
     return 1
   fi
 
-  # Ricompila solo se manca la build o se il codice è stato modificato.
-  if [ ! -f .next/BUILD_ID ] || [ -n "$(find app components lib -type f -newer .next/BUILD_ID 2>/dev/null | head -1)" ]; then
+  # Ricompila solo se manca la build o se il codice è stato modificato. Anche
+  # il cancello del PIN (proxy.ts) e le librerie (package-lock.json): una build
+  # vecchia con un Next.js nuovo sotto non partirebbe, o partirebbe storta.
+  if [ ! -f .next/BUILD_ID ] || [ -n "$(find app components lib proxy.ts instrumentation.ts next.config.ts package-lock.json -type f -newer .next/BUILD_ID 2>/dev/null | head -1)" ]; then
     echo "=== $(data_ora) — ricompilo ===" >>"$LOG"
     osascript -e 'display notification "Preparo l'"'"'app, ci vogliono pochi secondi…" with title "Finanze"' >/dev/null 2>&1
     if ! npm run build >>"$LOG" 2>&1; then
@@ -144,7 +146,7 @@ case "${1:-start}" in
       exit 1
     fi
 
-    if [ ! -f .next/BUILD_ID ] || [ -n "$(find app components lib -type f -newer .next/BUILD_ID 2>/dev/null | head -1)" ]; then
+    if [ ! -f .next/BUILD_ID ] || [ -n "$(find app components lib proxy.ts instrumentation.ts next.config.ts package-lock.json -type f -newer .next/BUILD_ID 2>/dev/null | head -1)" ]; then
       echo "=== $(data_ora) — ricompilo ===" >>"$LOG"
       if ! npm run build >>"$LOG" 2>&1; then
         osascript -e 'display notification "Errore in fase di preparazione. Vedi data/avvio.log" with title "Finanze"' >/dev/null 2>&1

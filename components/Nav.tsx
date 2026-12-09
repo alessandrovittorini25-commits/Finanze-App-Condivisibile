@@ -2,15 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import {
-  IconBond,
-  IconChart,
-  IconHome,
-  IconList,
-  IconReceipt,
-  IconSettings,
-  IconWallet,
-} from "./icons";
+import { IconBond, IconChart, IconHome, IconList, IconReceipt, IconScale, IconSettings, IconWallet } from "./icons";
 import ThemeToggle from "./ThemeToggle";
 
 /**
@@ -21,18 +13,36 @@ const LINKS = [
   { href: "/", label: "Riepilogo", corto: "Riepilogo", Icon: IconHome },
   { href: "/movimenti", label: "Movimenti", corto: "Movimenti", Icon: IconList },
   { href: "/investimenti", label: "Investimenti", corto: "Titoli", Icon: IconChart },
-  { href: "/obbligazioni", label: "Obbligazioni", corto: "Bond", Icon: IconBond },
+  { href: "/andamento", label: "Come vanno i soldi", corto: "Come va", Icon: IconScale },
+  {
+    href: "/obbligazioni",
+    label: "Obbligazioni",
+    corto: "Bond",
+    Icon: IconBond,
+    sezione: "obbligazioni",
+  },
   { href: "/fisco", label: "Fisco", corto: "Fisco", Icon: IconReceipt },
   { href: "/impostazioni", label: "Impostazioni", corto: "Opzioni", Icon: IconSettings },
 ];
+
+/**
+ * Le voci da mostrare: quelle delle sezioni in pausa spariscono. La barra è il
+ * posto dove si sente di più il peso di una funzione che non si usa — su
+ * telefono sono sei icone in fondo allo schermo, e una che non apri mai è
+ * spazio rubato a quelle che apri.
+ */
+function visibili(dormienti: string[]) {
+  return LINKS.filter((l) => !l.sezione || !dormienti.includes(l.sezione));
+}
 
 function isActive(pathname: string, href: string) {
   return href === "/" ? pathname === "/" : pathname.startsWith(href);
 }
 
 /** Barra laterale su computer. */
-export function Sidebar() {
+export function Sidebar({ dormienti = [] }: { dormienti?: string[] }) {
   const pathname = usePathname();
+  const links = visibili(dormienti);
   return (
     <aside className="hidden md:flex md:w-60 md:flex-col md:fixed md:inset-y-0 md:border-r bg-surface px-4 py-6">
       <div className="flex items-center gap-2.5 px-2 pb-6">
@@ -43,7 +53,7 @@ export function Sidebar() {
       </div>
 
       <nav className="flex flex-col gap-1">
-        {LINKS.map(({ href, label, Icon }) => {
+        {links.map(({ href, label, Icon }) => {
           const active = isActive(pathname, href);
           return (
             <Link
@@ -68,24 +78,27 @@ export function Sidebar() {
 }
 
 /** Barra in basso su telefono. */
-export function BottomNav() {
+export function BottomNav({ dormienti = [] }: { dormienti?: string[] }) {
   const pathname = usePathname();
+  const links = visibili(dormienti);
   return (
     <nav className="md:hidden fixed inset-x-0 bottom-0 z-40 border-t bg-surface/95 backdrop-blur safe-bottom">
-      <div className="grid grid-cols-6">
-        {LINKS.map(({ href, corto, label, Icon }) => {
+      {/* Le colonne si contano da sole: scritte a mano, la voce in più finiva
+          a capo da sola su una seconda riga. */}
+      <div className="grid" style={{ gridTemplateColumns: `repeat(${LINKS.length}, minmax(0, 1fr))` }}>
+        {links.map(({ href, corto, label, Icon }) => {
           const active = isActive(pathname, href);
           return (
             <Link
               key={href}
               href={href}
               aria-label={label}
-              className={`flex flex-col items-center gap-1 py-2.5 text-[10.5px] font-semibold transition-colors ${
+              className={`flex min-w-0 flex-col items-center gap-1 py-2.5 text-[10px] font-semibold transition-colors ${
                 active ? "text-accent" : "text-muted"
               }`}
             >
               <Icon className="h-[21px] w-[21px]" />
-              <span className="w-full truncate px-0.5 text-center">{corto}</span>
+              <span className="w-full truncate text-center">{corto}</span>
             </Link>
           );
         })}

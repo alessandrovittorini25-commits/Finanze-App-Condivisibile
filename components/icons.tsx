@@ -164,3 +164,12 @@ export function IconReceipt({ className = base }: Props) {
     </svg>
   );
 }
+
+/** Bilancia: la pagina che pesa come vanno i soldi, senza consigliare niente. */
+export function IconScale({ className = base }: Props) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
+      <path d="M12 3v18M7 21h10M3 8l4-3 4 3M3 8l2 5h4l-2-5M3 8h8M13 8l4-3 4 3M13 8l2 5h4l-2-5M13 8h8" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}

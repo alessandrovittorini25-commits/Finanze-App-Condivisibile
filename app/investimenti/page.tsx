@@ -2,9 +2,13 @@ import Link from "next/link";
 import { Suspense } from "react";
 import AddAsset from "@/components/AddAsset";
 import Allocazione from "@/components/Allocazione";
+import { dorme } from "@/lib/dormienti";
 import WalletBitcoin from "@/components/WalletBitcoin";
+import { statoKraken } from "@/lib/kraken";
 import AddTrade from "@/components/AddTrade";
 import AutoRefresh from "@/components/AutoRefresh";
+import { GuadagnoChart } from "@/components/Charts";
+import { puntiGuadagno, riassuntoGuadagno } from "@/lib/guadagno";
 import { Empty, SectionTitle } from "@/components/ui";
 import { IconChevron } from "@/components/icons";
 import {
@@ -18,9 +22,9 @@ import { proteggi } from "@/lib/blocco";
 import { all, getDb, getSetting, one } from "@/lib/db";
 import { contoFinecoUnivoco } from "@/lib/investimenti-conti";
 import { getSoldiFermi } from "@/lib/liquidita";
-import { fmtEur, fmtPct, fmtPrice, fmtQty, toCents } from "@/lib/money";
+import { fmtEur, fmtPct, fmtPrice, fmtQty, toCents, todayIso } from "@/lib/money";
 import { getPortfolio } from "@/lib/portfolio";
-import { getAccounts } from "@/lib/queries";
+import { getAccounts, getSnapshots } from "@/lib/queries";
 import { movimentiWallet, saldiWallet } from "@/lib/wallet";
 
 export const dynamic = "force-dynamic";
@@ -29,6 +33,17 @@ export default async function Investimenti() {
   await proteggi();
 
   const p = await getPortfolio();
+  // Il giorno di oggi si prende dai numeri qui sopra, non dall'ultima foto:
+  // la foto può essere di qualche ora fa, e il grafico direbbe una cifra e il
+  // «Ci stai guadagnando» un'altra, a pochi centimetri di distanza.
+  const oggi = todayIso();
+  const puntiAndamento = puntiGuadagno([
+    ...getSnapshots(400).filter((f) => f.date !== oggi),
+    ...(p.invested > 0
+      ? [{ date: oggi, invested: p.marketValue - p.unrealized, market_value: p.marketValue }]
+      : []),
+  ]);
+  const andamento = riassuntoGuadagno(puntiAndamento);
   const accounts = getAccounts();
   const finecoAccountId = contoFinecoUnivoco(getDb());
   const assetOptions = p.holdings.map((h) => ({
@@ -150,6 +165,13 @@ export default async function Investimenti() {
                   Quanto ti è costato
                 </div>
                 <div className="tabular mt-0.5 text-[18px] font-bold">{fmtEur(p.invested)}</div>
+                {/* Le ricompense contano nel costo — valgono quello che valevano
+                    quando sono arrivate — ma non le hai pagate tu: va detto. */}
+                {p.regalato >= 0.01 && (
+                  <div className="mt-0.5 text-[11.5px] leading-snug text-muted">
+                    (di cui {fmtEur(p.regalato)} regalati dalle ricompense)
+                  </div>
+                )}
               </div>
               <div className="px-5 py-3.5">
                 <div className="text-[12px] font-semibold uppercase tracking-wide text-muted">
@@ -167,8 +189,15 @@ export default async function Investimenti() {
             </div>
 
             <p className="border-t px-5 py-2.5 text-[12.5px] leading-relaxed text-muted">
-              Quello che possiedi adesso l&apos;hai pagato <strong>{fmtEur(p.invested)}</strong> e
-              oggi vale <strong>{fmtEur(p.marketValue)}</strong>. La differenza è ancora solo sulla
+              Quello che possiedi adesso è costato <strong>{fmtEur(p.invested)}</strong>
+              {p.regalato >= 0.01 && (
+                <>
+                  {" "}
+                  — di cui <strong>{fmtEur(p.invested - p.regalato)}</strong> di tasca tua e{" "}
+                  {fmtEur(p.regalato)} ricevuti in regalo —
+                </>
+              )}{" "}
+              e oggi vale <strong>{fmtEur(p.marketValue)}</strong>. La differenza è ancora solo sulla
               carta: diventa {p.unrealized >= 0 ? "un guadagno vero" : "una perdita vera"} solo
               quando vendi.
             </p>
@@ -182,6 +211,48 @@ export default async function Investimenti() {
               </p>
             )}
           </section>
+
+          {/* La strada, non solo il punto d'arrivo: «oggi −128 €» vuol dire una
+              cosa se un mese fa eri a −500 e un'altra se eri a +1.400. */}
+          {andamento && (
+            <section className="card p-4">
+              <SectionTitle>Quanto stai guadagnando, giorno per giorno</SectionTitle>
+              <div className="mb-3 grid grid-cols-2 gap-x-4 gap-y-2.5 md:grid-cols-4">
+                {[
+                  ["Oggi", andamento.oggi],
+                  ["Un mese fa", andamento.unMeseFa],
+                  ["Il punto più alto", andamento.massimo],
+                  ["Il punto più basso", andamento.minimo],
+                ].map(([etichetta, punto]) =>
+                  punto && typeof punto === "object" ? (
+                    <div key={String(etichetta)}>
+                      <div className="text-[11.5px] font-semibold uppercase tracking-wide text-muted">
+                        {String(etichetta)}
+                      </div>
+                      <div
+                        className={`tabular text-[16px] font-bold ${punto.v >= 0 ? "up" : "down"}`}
+                      >
+                        {punto.v >= 0 ? "+" : "−"}
+                        {fmtEur(Math.abs(punto.v))}
+                      </div>
+                      <div className="text-[11.5px] text-muted">
+                        {new Date(punto.t).toLocaleDateString("it-IT", {
+                          day: "numeric",
+                          month: "long",
+                        })}
+                      </div>
+                    </div>
+                  ) : null,
+                )}
+              </div>
+              <GuadagnoChart punti={puntiAndamento} />
+              <p className="mt-2 text-[12px] leading-relaxed text-muted">
+                È la differenza fra quanto valevano i tuoi titoli quel giorno e quanto ti erano
+                costati. Comprarne altri non la sposta — sale il costo e sale il valore — la
+                spostano solo i prezzi.
+              </p>
+            </section>
+          )}
 
           {/* Come è diviso il portafoglio */}
           {gruppi.length > 0 && (
@@ -405,14 +476,16 @@ export default async function Investimenti() {
         Fuori dal ramo qui sopra di proposito: il fondo emergenze serve anche —
         anzi soprattutto — a chi non ha ancora investito niente.
       */}
-      <Allocazione
-        posizioni={posizioni}
-        liquiditaCents={soldi.liquiditaCents - soldi.esclusiCents}
-        spesaMediaCents={soldi.spesaMediaCents}
-        mesiUsati={soldi.mesiUsati}
-        piano={soldi.piano}
-        bersaglio={bersaglio}
-      />
+      {!dorme("allocazione") && (
+        <Allocazione
+          posizioni={posizioni}
+          liquiditaCents={soldi.liquiditaCents - soldi.esclusiCents}
+          spesaMediaCents={soldi.spesaMediaCents}
+          mesiUsati={soldi.mesiUsati}
+          piano={soldi.piano}
+          bersaglio={bersaglio}
+        />
+      )}
     </div>
   );
 }
@@ -431,9 +504,19 @@ async function SezioneWallet({
   registrati: number;
 }) {
   const saldi = await saldiWallet();
+  // I bitcoin comprati su Kraken e non ancora spostati stanno lì, non sulla
+  // blockchain dei tuoi indirizzi: senza contarli, ogni acquisto su Kraken
+  // farebbe gridare il riquadro a un indirizzo mancante che non manca.
+  const suKraken = statoKraken().saldi?.btc ?? 0;
   if (saldi.length === 0) {
     return (
-      <WalletBitcoin wallets={[]} prezzoBtc={prezzoBtc} registrati={registrati} movimentiRegistrati={[]} />
+      <WalletBitcoin
+        wallets={[]}
+        prezzoBtc={prezzoBtc}
+        registrati={registrati}
+        suExchange={suKraken}
+        movimentiRegistrati={[]}
+      />
     );
   }
 
@@ -457,6 +540,7 @@ async function SezioneWallet({
       wallets={conMovimenti}
       prezzoBtc={prezzoBtc}
       registrati={registrati}
+      suExchange={suKraken}
       movimentiRegistrati={movimentiRegistrati}
     />
   );

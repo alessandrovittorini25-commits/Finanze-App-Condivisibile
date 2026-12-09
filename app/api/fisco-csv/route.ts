@@ -1,10 +1,6 @@
+import { cellaCsv } from "@/lib/csv";
 import { sbloccato } from "@/lib/blocco";
 import { calcolaFisco } from "@/lib/fisco";
-
-function cella(v: string | number) {
-  const s = String(v);
-  return /[";\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
 
 const euro = (n: number) => n.toFixed(2).replace(".", ",");
 
@@ -75,7 +71,7 @@ export async function GET(request: Request) {
   );
 
   // Il BOM fa leggere correttamente gli accenti a Excel.
-  const csv = "﻿" + righe.map((r) => r.map(cella).join(";")).join("\r\n");
+  const csv = "﻿" + righe.map((r) => r.map(cellaCsv).join(";")).join("\r\n");
 
   return new Response(csv, {
     headers: {

@@ -25,11 +25,22 @@ import {
   togliPin,
 } from "./blocco";
 import { CHIAVE_ALLOCAZIONE, CLASSI, normalizzaBersaglio } from "./allocazione";
-import { rivisto, separa, stessoMovimento } from "./autoconferma";
+import { abbinamentoValido } from "./accoppiate";
+import { movimentiSpezzati, rivisto, separa, stessoMovimento } from "./autoconferma";
+import {
+  contoDiDestinazione,
+  ibanValido,
+  normalizzaIban,
+  normalizzaParola,
+  PAROLA_MINIMA,
+} from "./giroconti";
+import type { StatoAscolto } from "./ascolto";
+import { ripristinaTutto } from "./backup";
 import { aggiungiPeriodi } from "./cadenze";
 import { all, getDb, getSetting, one, run, setSetting } from "./db";
 import {
   chiaveDescrizione,
+  paroleDelNome,
   indovinaCategoria,
   indovinaConFonte,
   type RegolaImparata,
@@ -44,6 +55,20 @@ import { fmtCents, parseAmount, todayIso, toCents } from "./money";
 import { normalizzaPiano } from "./obbligazioni";
 import { getAccounts, getCategories } from "./queries";
 import { impostaRete } from "./rete";
+import {
+  type StatoRimborso,
+  collegaRimborso,
+  scollegaRimborso,
+  statoRimborso,
+} from "./collega-rimborsi";
+import { cambiaSonno } from "./dormienti";
+import { riprendiConti, togliCollegamentiVuoti } from "./ricollega";
+import {
+  collegaKrakenConChiave,
+  ErroreKraken,
+  importaDaKraken,
+  scollegaKrakenFile,
+} from "./kraken";
 import {
   collega,
   ErroreTelegram,
@@ -141,7 +166,8 @@ export async function updateTransaction(fd: FormData): Promise<ActionResult> {
 
   run(
     `UPDATE transactions
-        SET kind = ?, amount_cents = ?, date = ?, category_id = ?, account_id = ?, note = ?
+        SET kind = ?, amount_cents = ?, date = ?, category_id = ?, account_id = ?, note = ?,
+            bloccato = ?
       WHERE id = ?`,
     str(fd, "kind") === "income" ? "income" : "expense",
     toCents(Math.abs(amount)),
@@ -149,22 +175,68 @@ export async function updateTransaction(fd: FormData): Promise<ActionResult> {
     intOrNull(fd, "category_id"),
     intOrNull(fd, "account_id"),
     str(fd, "note").slice(0, 300),
+    // «Non toccarlo più»: lo decidi salvando, insieme alla correzione. Senza
+    // il campo nel modulo resta 0, che è il comportamento di sempre.
+    str(fd, "bloccato") === "1" ? 1 : 0,
     id,
   );
   aggiorna();
   return OK;
 }
 
+type RigaDaRifiutare = {
+  bank_ref: string;
+  date: string;
+  note: string;
+  kind: string;
+  amount_cents: number;
+};
+
+/**
+ * Si segna che un movimento arrivato dalla banca l'hai **rifiutato**.
+ *
+ * Serve perché «già registrato» si leggeva solo dai movimenti esistenti: se
+ * cancellavi quello che la banca aveva mandato — tipico quando lo riscrivi a
+ * modo tuo, per esempio come giroconto fra due tuoi conti — al controllo dopo
+ * per la banca era roba nuova, e l'app lo riproponeva o se lo registrava da
+ * sola. Da qui esce solo se lo dici tu, da Impostazioni → Banche.
+ */
+function ricordaRifiutato(righe: RigaDaRifiutare[], motivo: string): void {
+  const daSegnare = righe.filter((r) => r.bank_ref !== "");
+  if (daSegnare.length === 0) return;
+
+  const ins = getDb().prepare(
+    `INSERT INTO bank_scartati (riferimento, data, descrizione, centesimi, motivo)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(riferimento) DO UPDATE
+       SET motivo = excluded.motivo, created_at = datetime('now')`,
+  );
+  for (const r of daSegnare) {
+    ins.run(
+      r.bank_ref,
+      r.date,
+      r.note.slice(0, 200),
+      r.kind === "income" ? r.amount_cents : -r.amount_cents,
+      motivo,
+    );
+  }
+}
+
 export async function deleteTransaction(id: number): Promise<ActionResult> {
   if (!Number.isInteger(id)) return fail("Movimento non trovato.");
-  const investimento = one<{ investment_trade_id: number | null }>(
-    "SELECT investment_trade_id FROM transactions WHERE id = ?",
+  const riga = one<RigaDaRifiutare & { investment_trade_id: number | null }>(
+    `SELECT investment_trade_id, bank_ref, date, note, kind, amount_cents
+       FROM transactions WHERE id = ?`,
     id,
   );
-  if (investimento?.investment_trade_id) {
+  if (!riga) return fail("Movimento non trovato.");
+  if (riga.investment_trade_id) {
     return fail("Questo movimento si modifica dalla relativa operazione in Investimenti.");
   }
   run("DELETE FROM transactions WHERE id = ?", id);
+  // Cancellato vuol dire cancellato: se veniva dalla banca, il prossimo
+  // controllo non deve riproporlo come se fosse appena arrivato.
+  ricordaRifiutato([riga], "cancellato");
   aggiorna();
   return OK;
 }
@@ -198,6 +270,7 @@ export async function importaMovimenti(
       `INSERT INTO transactions (kind, amount_cents, date, category_id, account_id, note)
        VALUES (?, ?, ?, ?, ?, ?)`,
     );
+    const propri = nomiPropri();
     const impara = db.prepare(
       `INSERT INTO import_rules (parola, category_id, usata_il) VALUES (?, ?, datetime('now'))
        ON CONFLICT(parola) DO UPDATE SET category_id = excluded.category_id, usata_il = excluded.usata_il`,
@@ -219,7 +292,7 @@ export async function importaMovimenti(
       inseriti++;
 
       if (r.categoriaId) {
-        const chiave = chiaveDescrizione(String(r.descrizione ?? ""));
+        const chiave = chiaveDescrizione(String(r.descrizione ?? ""), propri);
         if (chiave) impara.run(chiave, r.categoriaId);
       }
     }
@@ -234,6 +307,16 @@ export async function importaMovimenti(
 }
 
 /** Le regole imparate finora, per indovinare le categorie del prossimo file. */
+/**
+ * Le parole dei nomi degli intestatari dei conti: compaiono in fondo a ogni
+ * riga di Revolut, e non dicono niente su dove sono andati i soldi.
+ */
+function nomiPropri(): Set<string> {
+  return paroleDelNome(
+    all<{ nome: string }>("SELECT nome FROM bank_accounts WHERE nome <> ''").map((r) => r.nome),
+  );
+}
+
 export async function regoleImparate(): Promise<RegolaImparata[]> {
   return all<{ parola: string; category_id: number }>(
     "SELECT parola, category_id FROM import_rules WHERE category_id IS NOT NULL",
@@ -439,6 +522,10 @@ export async function completaCollegamento(
         linkId = Number(r.lastInsertRowid);
       }
 
+      // Rinnovando il permesso la banca ridà i conti con un codice nuovo: qui
+      // si riconoscono da IBAN e valuta, e tengono abbinamento e date.
+      riprendiConti(db, linkId, s.conti);
+
       // Ricollegare la stessa banca aggiorna i conti che c'erano già, così
       // l'abbinamento ai conti dell'app e la data dell'ultimo scarico restano.
       const ins = db.prepare(
@@ -452,6 +539,8 @@ export async function completaCollegamento(
       // I tentativi lasciati a metà (chiuso il browser, codice scaduto) non
       // servono più a niente: se ne restano in giro li buttiamo adesso.
       run("DELETE FROM bank_links WHERE session_id = '' AND id <> ?", linkId);
+      // La sessione vecchia, rimasta senza conti dopo il rinnovo, non serve più.
+      togliCollegamentiVuoti(db, linkId);
 
       db.exec("COMMIT");
     } catch (e) {
@@ -559,7 +648,15 @@ const MINUTI_DOPO_UN_ERRORE = 20;
 export async function sincronizzaBanche(
   forzato = false,
 ): Promise<
-  ActionResult & { nuovi?: number; errori?: string[]; corretti?: string[]; abbinati?: number }
+  ActionResult & {
+    nuovi?: number;
+    errori?: string[];
+    corretti?: string[];
+    abbinati?: number;
+    spezzati?: number;
+    ritoccati?: string[];
+    giroconti?: number;
+  }
 > {
   if (!collegamentoConfigurato()) return { ok: true, nuovi: 0 };
 
@@ -598,6 +695,7 @@ export async function sincronizzaBanche(
 
   const categorie = getCategories();
   const imparate = await regoleImparate();
+  const propri = nomiPropri();
   const db = getDb();
   // Non basta sapere **se** un movimento è già registrato: serve anche con che
   // importo. Una spesa con carta nasce spesso come preautorizzazione e si
@@ -605,17 +703,86 @@ export async function sincronizzaBanche(
   // 238,98 € che poi si spezza in tre addebiti. Guardando solo il riferimento
   // l'app saltava la versione corretta e si teneva quella vecchia per sempre.
   const gia = new Map(
-    all<{ id: number; bank_ref: string; kind: string; amount_cents: number; date: string }>(
-      "SELECT id, bank_ref, kind, amount_cents, date FROM transactions WHERE bank_ref <> ''",
+    all<{
+      id: number;
+      bank_ref: string;
+      kind: string;
+      amount_cents: number;
+      date: string;
+      bloccato: number;
+      transfer_id: number | null;
+    }>(
+      `SELECT id, bank_ref, kind, amount_cents, date, bloccato, transfer_id
+         FROM transactions WHERE bank_ref <> ''`,
     ).map((r) => [r.bank_ref, r]),
+  );
+
+  // I conti che si riconoscono da un bonifico: Kraken, e qualunque altro conto
+  // a cui hai dato un IBAN o una parola. Un bonifico verso uno di questi non è
+  // una spesa, è un giroconto — i soldi restano tuoi, cambiano solo posto.
+  const contiPropri = all<{ id: number; iban: string; riconosci: string }>(
+    `SELECT id, iban, riconosci FROM accounts
+      WHERE archived = 0 AND (iban <> '' OR riconosci <> '')`,
+  );
+  const giroUscita = db.prepare(
+    `INSERT INTO transactions (kind, amount_cents, date, account_id, note, bank_ref)
+     VALUES ('expense', ?, ?, ?, ?, ?)`,
+  );
+  const giroLega = db.prepare("UPDATE transactions SET transfer_id = ? WHERE id = ?");
+  const giroEntrata = db.prepare(
+    `INSERT INTO transactions (kind, amount_cents, date, account_id, note, transfer_id)
+     VALUES ('income', ?, ?, ?, ?, ?)`,
+  );
+  // Le due metà di un giroconto si muovono insieme: se la banca rivede la
+  // cifra, aggiornare solo la riga che lei conosce lascerebbe l'altra conto
+  // con un importo diverso, e i soldi comparirebbero o sparirebbero dal nulla.
+  const riviGiroconto = db.prepare(
+    "UPDATE transactions SET amount_cents = ?, date = ? WHERE transfer_id = ?",
+  );
+  // Quelli che hai ripescato dai rifiutati. Un movimento di un mese fa la
+  // banca non lo rimanda più (si guarda indietro solo di una settimana), quindi
+  // senza questo elenco «ripescare» lo toglieva dai rifiutati e basta: non
+  // tornava in attesa e spariva da tutte e due le parti.
+  const ripescati = leggiRipescati();
+  const piuVecchioRipescato = Object.values(ripescati).sort()[0] ?? "";
+
+  // Quello che hai rifiutato resta fuori, e non per un giro solo: è l'unica
+  // cosa che l'app non rimette in discussione da sola.
+  const rifiutati = new Set(
+    all<{ riferimento: string }>("SELECT riferimento FROM bank_scartati").map((r) => r.riferimento),
   );
   const cerca = db.prepare(
     "SELECT COUNT(*) AS n FROM transactions WHERE date = ? AND amount_cents = ? AND kind = ?",
   );
+  // Non più `INSERT OR IGNORE`: una riga già in attesa veniva lasciata com'era
+  // per sempre. Ma i movimenti in attesa sono quasi tutti **sospesi**, e un
+  // sospeso è proprio quello che la banca cambia: un Mediaworld bloccato a
+  // 262,44 € si è chiuso a 119,49 € e in elenco restava la cifra vecchia —
+  // confermandolo ci finivano dentro 142,95 € che non erano mai usciti.
+  // La categoria indovinata si tiene, perché può essere stata corretta da te;
+  // si rifà solo se il movimento ha cambiato verso, dove non avrebbe più senso.
   const ins = db.prepare(
-    `INSERT OR IGNORE INTO bank_inbox
+    `INSERT INTO bank_inbox
        (riferimento, bank_account_id, data, descrizione, centesimi, categoria_id, sospeso, duplicato)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(riferimento) DO UPDATE SET
+       data        = excluded.data,
+       descrizione = excluded.descrizione,
+       centesimi   = excluded.centesimi,
+       sospeso     = excluded.sospeso,
+       duplicato   = excluded.duplicato,
+       categoria_id = CASE
+         WHEN (bank_inbox.centesimi > 0) = (excluded.centesimi > 0) THEN bank_inbox.categoria_id
+         ELSE excluded.categoria_id
+       END`,
+  );
+
+  // Com'erano le righe in attesa prima di questo giro: serve a distinguere una
+  // riga nuova da una che la banca ha rivisto mentre aspettava.
+  const inAttesaPrima = new Map(
+    all<{ riferimento: string; data: string; centesimi: number; sospeso: number }>(
+      "SELECT riferimento, data, centesimi, sospeso FROM bank_inbox",
+    ).map((r) => [r.riferimento, r]),
   );
   // I movimenti scritti a mano, senza riferimento della banca: sono i candidati
   // per l'abbinamento quando la banca pubblica in ritardo quello che tu avevi
@@ -624,10 +791,24 @@ export async function sincronizzaBanche(
   const aMano = db.prepare(
     "SELECT id, kind, amount_cents, date FROM transactions WHERE account_id = ? AND bank_ref = ''",
   );
+  // I soli movimenti a cui si prova ad accostare **più righe** della banca:
+  // quelli nati da un acquisto registrato in Investimenti. È lì che la banca
+  // spezza (un ordine da 4 quote diventa 1 + 3), e restringere il campo a
+  // questi toglie di mezzo il falso positivo che conta: due addebiti uguali
+  // nello stesso giorno — due spese da 20 € — con una tua spesa da 40 €
+  // lì accanto, che la somma spiegherebbe benissimo pur essendo altro.
+  const daInvestimenti = db.prepare(
+    `SELECT id, kind, amount_cents, date FROM transactions
+      WHERE account_id = ? AND bank_ref = '' AND investment_trade_id IS NOT NULL`,
+  );
+
   // Attacca il riferimento della banca a un movimento che avevi scritto tu.
   // La data si allinea a quella della banca di proposito: lasciando la tua,
   // il controllo delle revisioni vedrebbe una differenza a ogni singolo giro.
   const abbina = db.prepare("UPDATE transactions SET bank_ref = ?, date = ? WHERE id = ?");
+  // I pezzi riconosciuti escono dall'elenco in arrivo: se un controllo
+  // precedente li aveva già proposti, restarebbero lì a chiedere conferma.
+  const fuoriDallattesa = db.prepare("DELETE FROM bank_inbox WHERE riferimento = ?");
 
   // Aggiorna importo, verso e data di un movimento che la banca ha rivisto.
   // Categoria e nota restano quelle che hai messo tu: la banca è la fonte
@@ -638,8 +819,12 @@ export async function sincronizzaBanche(
 
   let nuovi = 0;
   let abbinati = 0;
+  let spezzati = 0;
+  let giroconti = 0;
   const errori: string[] = [];
   const corretti: string[] = [];
+  /** Righe che aspettavano una conferma e che la banca ha rivisto nel frattempo. */
+  const ritoccati: string[] = [];
 
   for (const c of conti) {
     // La prima volta si guarda indietro 90 giorni; poi si riparte da qualche
@@ -648,7 +833,11 @@ export async function sincronizzaBanche(
     const naturale = c.ultimo_sync
       ? new Date(Date.parse(c.ultimo_sync) - 7 * 86_400_000).toISOString().slice(0, 10)
       : new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10);
-    const dal = c.dal && c.dal > naturale ? c.dal : naturale;
+    const dalSolito = c.dal && c.dal > naturale ? c.dal : naturale;
+    // Se c'è un ripescato più vecchio si scende fin lì, ma solo per lui: gli
+    // altri movimenti di quel periodo restano com'erano.
+    const dal =
+      piuVecchioRipescato && piuVecchioRipescato < dalSolito ? piuVecchioRipescato : dalSolito;
 
     // Il saldo si chiede per primo e per conto suo: è quello che alimenta la
     // quadratura, e non deve dipendere dal fatto che i movimenti arrivino.
@@ -674,17 +863,41 @@ export async function sincronizzaBanche(
       continue;
     }
 
+    // Le righe nuove di questo conto, messe da parte in attesa di sapere se
+    // sono spese a sé o i pezzi di un movimento che avevi già registrato tu.
+    const daProporre: typeof movimenti = [];
+
     for (const m of movimenti) {
       const rif = riferimento(m);
+      // Prima di tutto il resto: un movimento rifiutato non si ripropone, non
+      // si abbina e non si registra. Torna solo se lo ripeschi tu.
+      if (rifiutati.has(rif)) continue;
+      if (m.data < dalSolito && !(rif in ripescati)) continue;
 
       const nostro = gia.get(rif);
       if (nostro) {
         // Già registrato: resta da controllare che dica ancora la stessa cosa.
+        // L'hai corretto tu e hai detto di lasciarlo stare: qui la banca non
+        // entra. È il contrario del caso Mediaworld — là la banca sapeva meglio
+        // di noi, qui sei tu a sapere meglio di lei, e l'ultima parola è tua.
+        if (nostro.bloccato) continue;
+
         const verso = m.centesimi > 0 ? "income" : "expense";
         const importo = Math.abs(m.centesimi);
         if (rivisto(nostro, m)) {
-          rivedi.run(verso, importo, m.data, nostro.id);
-          gia.set(rif, { ...nostro, kind: verso, amount_cents: importo, date: m.data });
+          if (nostro.transfer_id) {
+            // Un giroconto non cambia verso: cambiano solo cifra e data, e
+            // cambiano per tutte e due le righe.
+            riviGiroconto.run(importo, m.data, nostro.transfer_id);
+          } else {
+            rivedi.run(verso, importo, m.data, nostro.id);
+          }
+          gia.set(rif, {
+            ...nostro,
+            kind: nostro.transfer_id ? nostro.kind : verso,
+            amount_cents: importo,
+            date: m.data,
+          });
           corretti.push(
             `${m.descrizione.slice(0, 30)}: ${fmtCents(
               nostro.kind === "income" ? nostro.amount_cents : -nostro.amount_cents,
@@ -715,11 +928,119 @@ export async function sincronizzaBanche(
             kind: m.centesimi > 0 ? "income" : "expense",
             amount_cents: Math.abs(m.centesimi),
             date: m.data,
+            // Appena abbinato: da qui in poi lo segue la banca, come prima.
+            bloccato: 0,
+            transfer_id: null,
           });
+          // Se la banca l'aveva già pubblicata prima che lo scrivessi tu, la riga
+          // stava fra quelle in attesa: collegata al tuo movimento, da lì esce.
+          // Restando, confermarla avrebbe contato la stessa cosa due volte.
+          fuoriDallattesa.run(rif);
           abbinati++;
           continue;
         }
+
+        // Un bonifico verso un tuo conto: Kraken, riconosciuto dall'IBAN o
+        // dalla parola nella causale. Viene **dopo** l'abbinamento qui sopra di
+        // proposito: se il giroconto l'avevi già scritto tu, la banca si attacca
+        // a quello invece di farne nascere un secondo.
+        const verso = contoDiDestinazione(
+          {
+            centesimi: m.centesimi,
+            descrizione: m.descrizione,
+            ibanDestinatario: m.ibanDestinatario,
+          },
+          contiPropri,
+          c.account_id,
+        );
+        if (verso !== null) {
+          const importo = Math.abs(m.centesimi);
+          const nota = m.descrizione.slice(0, 300);
+          try {
+            db.exec("BEGIN");
+            const uscita = giroUscita.run(importo, m.data, c.account_id, nota, rif);
+            const gruppo = Number(uscita.lastInsertRowid);
+            giroLega.run(gruppo, gruppo);
+            giroEntrata.run(importo, m.data, verso, nota, gruppo);
+            // Se un controllo precedente l'aveva già messo in attesa, esce.
+            fuoriDallattesa.run(rif);
+            db.exec("COMMIT");
+            gia.set(rif, {
+              id: gruppo,
+              bank_ref: rif,
+              kind: "expense",
+              amount_cents: importo,
+              date: m.data,
+              bloccato: 0,
+              transfer_id: gruppo,
+            });
+            giroconti++;
+          } catch {
+            // Mezzo giroconto è peggio di niente: si torna indietro e il
+            // movimento finisce fra quelli da guardare, come prima.
+            db.exec("ROLLBACK");
+            daProporre.push(m);
+          }
+          continue;
+        }
       }
+
+      // Non si propone subito: prima vanno viste **tutte** le righe nuove di
+      // questo conto, perché un tuo movimento la banca lo può aver pubblicato
+      // a pezzi, e preso da solo nessun pezzo somiglia a niente.
+      daProporre.push(m);
+    }
+
+    // Un acquisto di titoli da 520 € Fineco lo manda come 130 + 390: non sono
+    // due spese nuove, sono quell'acquisto — che tu hai già registrato in
+    // Investimenti, e che ha già scalato i soldi dal conto. Confermarli
+    // vorrebbe dire contarlo due volte.
+    if (c.account_id && daProporre.length > 1) {
+      const pezzi = daProporre.map((m) => ({
+        riferimento: riferimento(m),
+        centesimi: m.centesimi,
+        data: m.data,
+        descrizione: m.descrizione,
+      }));
+      const trovati = movimentiSpezzati(
+        pezzi,
+        daInvestimenti.all(c.account_id) as Array<{
+          id: number;
+          kind: string;
+          amount_cents: number;
+          date: string;
+        }>,
+      );
+
+      for (const t of trovati) {
+        const suoi = daProporre.filter((m) => t.riferimenti.includes(riferimento(m)));
+        // Il tuo movimento non si tocca: resta con l'importo intero e la data
+        // in cui hai comprato. Attaccargli il riferimento di **un** pezzo
+        // sarebbe peggio del male — al controllo dopo la revisione vedrebbe
+        // 520 € dove la banca dice 130 e te lo «correggerebbe».
+        ricordaRifiutato(
+          suoi.map((m) => ({
+            bank_ref: riferimento(m),
+            date: m.data,
+            note: m.descrizione,
+            kind: m.centesimi > 0 ? "income" : "expense",
+            amount_cents: Math.abs(m.centesimi),
+          })),
+          "già contato",
+        );
+        for (const m of suoi) {
+          const rif = riferimento(m);
+          rifiutati.add(rif);
+          // Se erano già in attesa da un controllo precedente, escono di lì.
+          fuoriDallattesa.run(rif);
+        }
+        spezzati += suoi.length;
+      }
+    }
+
+    for (const m of daProporre) {
+      const rif = riferimento(m);
+      if (rifiutati.has(rif)) continue;
 
       const doppio = cerca.get(
         m.data,
@@ -727,17 +1048,29 @@ export async function sincronizzaBanche(
         m.centesimi > 0 ? "income" : "expense",
       ) as { n: number };
 
-      const esito = ins.run(
+      const prima = inAttesaPrima.get(rif);
+      ins.run(
         rif,
         c.id,
         m.data,
         m.descrizione,
         m.centesimi,
-        indovinaCategoria(m.descrizione, m.centesimi > 0, categorie, imparate),
+        indovinaCategoria(m.descrizione, m.centesimi > 0, categorie, imparate, propri),
         m.sospeso ? 1 : 0,
         doppio.n > 0 ? 1 : 0,
       );
-      if (esito.changes > 0) nuovi++;
+
+      if (!prima) {
+        nuovi++;
+      } else if (
+        prima.centesimi !== m.centesimi ||
+        prima.data !== m.data ||
+        prima.sospeso !== (m.sospeso ? 1 : 0)
+      ) {
+        ritoccati.push(
+          `${m.descrizione.slice(0, 30)}: ${fmtCents(prima.centesimi)} → ${fmtCents(m.centesimi)}`,
+        );
+      }
     }
 
     db.prepare("UPDATE bank_accounts SET ultimo_sync = ? WHERE id = ?").run(todayIso(), c.id);
@@ -745,6 +1078,10 @@ export async function sincronizzaBanche(
 
   // L'esito va conservato: un controllo automatico fallito non ha nessuno a cui
   // dirlo sul momento, e senza questo resterebbe un guasto invisibile.
+  // Ripescati: se tutte le banche hanno risposto sono tornati in attesa (o
+  // erano già registrati), e l'elenco ha fatto il suo lavoro. Con una banca
+  // giù si riprova al giro dopo.
+  if (errori.length === 0 && Object.keys(ripescati).length > 0) setSetting(RIPESCATI, "");
   setSetting("banca_esito", errori.length > 0 ? "errore" : "ok");
   setSetting("banca_errori", errori.join(" · ").slice(0, 500));
 
@@ -754,8 +1091,17 @@ export async function sincronizzaBanche(
     setSetting("banca_corretti", corretti.join("\n").slice(0, 800));
   }
 
-  if (nuovi > 0 || corretti.length > 0 || abbinati > 0) aggiorna();
-  return { ok: true, nuovi, errori, corretti, abbinati };
+  if (
+    nuovi > 0 ||
+    corretti.length > 0 ||
+    abbinati > 0 ||
+    spezzati > 0 ||
+    ritoccati.length > 0 ||
+    giroconti > 0
+  ) {
+    aggiorna();
+  }
+  return { ok: true, nuovi, errori, corretti, abbinati, spezzati, ritoccati, giroconti };
 }
 
 export type MovimentoDaConfermare = {
@@ -793,9 +1139,10 @@ export async function registraSicuri(): Promise<{ registrati: number; restano: n
 
   const categorie = getCategories();
   const imparate = await regoleImparate();
+  const propri = nomiPropri();
 
   const candidati = righe.map((r) => {
-    const g = indovinaConFonte(r.descrizione, r.centesimi > 0, categorie, imparate);
+    const g = indovinaConFonte(r.descrizione, r.centesimi > 0, categorie, imparate, propri);
     return {
       ...r,
       riferimento: r.riferimento,
@@ -869,6 +1216,7 @@ export async function registraDaBanca(
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
     const togli = db.prepare("DELETE FROM bank_inbox WHERE riferimento = ?");
+    const propri = nomiPropri();
     const impara = db.prepare(
       `INSERT INTO import_rules (parola, category_id, usata_il) VALUES (?, ?, datetime('now'))
        ON CONFLICT(parola) DO UPDATE SET category_id = excluded.category_id, usata_il = excluded.usata_il`,
@@ -895,7 +1243,7 @@ export async function registraDaBanca(
       inseriti++;
 
       if (r.categoriaId) {
-        const chiave = chiaveDescrizione(String(r.descrizione ?? ""));
+        const chiave = chiaveDescrizione(String(r.descrizione ?? ""), propri);
         if (chiave) impara.run(chiave, r.categoriaId);
       }
     }
@@ -910,7 +1258,58 @@ export async function registraDaBanca(
 }
 
 export async function scartaDaBanca(riferimento: string): Promise<ActionResult> {
-  run("DELETE FROM bank_inbox WHERE riferimento = ?", String(riferimento));
+  const rif = String(riferimento);
+  // Scartare non è «nascondilo adesso»: prima lo si toglieva solo dall'elenco
+  // in arrivo, e il controllo dopo lo rimetteva lì uguale.
+  const riga = one<{ data: string; descrizione: string; centesimi: number }>(
+    "SELECT data, descrizione, centesimi FROM bank_inbox WHERE riferimento = ?",
+    rif,
+  );
+  if (riga) {
+    ricordaRifiutato(
+      [
+        {
+          bank_ref: rif,
+          date: riga.data,
+          note: riga.descrizione,
+          kind: riga.centesimi > 0 ? "income" : "expense",
+          amount_cents: Math.abs(riga.centesimi),
+        },
+      ],
+      "scartato",
+    );
+  }
+  run("DELETE FROM bank_inbox WHERE riferimento = ?", rif);
+  aggiorna();
+  return OK;
+}
+
+/**
+ * Rimette in gioco un movimento che avevi rifiutato: al prossimo controllo la
+ * banca lo manda di nuovo e torna fra quelli in arrivo.
+ */
+const RIPESCATI = "banca_ripescati";
+
+/** I ripescati che la banca deve ancora rimandare: riferimento → data. */
+function leggiRipescati(): Record<string, string> {
+  try {
+    const v = JSON.parse(getSetting(RIPESCATI) || "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function ripescaScartato(riferimento: string): Promise<ActionResult> {
+  const rif = String(riferimento);
+  const riga = one<{ data: string }>("SELECT data FROM bank_scartati WHERE riferimento = ?", rif);
+  if (!riga) return fail("Questo movimento non è fra quelli rifiutati.");
+  run("DELETE FROM bank_scartati WHERE riferimento = ?", rif);
+  // Si segna da dove riprenderlo: al prossimo controllo la banca lo rimanda e
+  // torna fra quelli in attesa, anche se è di mesi fa.
+  if (ISO_DATE.test(riga.data)) {
+    setSetting(RIPESCATI, JSON.stringify({ ...leggiRipescati(), [rif]: riga.data }));
+  }
   aggiorna();
   return OK;
 }
@@ -929,6 +1328,103 @@ export async function scartaPrimaDi(data: string): Promise<ActionResult & { scar
 
   aggiorna();
   return { ok: true, scartati: Number(via.changes) };
+}
+
+/* ------------------------------------------------------------- rimborsi */
+
+/** Per il riquadro «Rimborso di…»: gli acquisti fra cui scegliere e com'è adesso. */
+export async function leggiRimborso(id: number): Promise<StatoRimborso | null> {
+  if (!Number.isInteger(id)) return null;
+  return statoRimborso(id);
+}
+
+export async function salvaRimborso(id: number, acquisti: number[]): Promise<ActionResult> {
+  if (!Number.isInteger(id)) return fail("Movimento non trovato.");
+  try {
+    collegaRimborso(id, Array.isArray(acquisti) ? acquisti.map(Number) : []);
+  } catch (e) {
+    return fail(e instanceof Error ? e.message : "Non sono riuscito a collegarlo.");
+  }
+  aggiorna();
+  return OK;
+}
+
+/** Torna a essere un'entrata normale, e l'app non lo ricollega da sola. */
+export async function liberaRimborso(id: number): Promise<ActionResult> {
+  if (!Number.isInteger(id)) return fail("Movimento non trovato.");
+  scollegaRimborso(id);
+  aggiorna();
+  return OK;
+}
+
+/* ---------------------------------------------------------------- kraken */
+
+/**
+ * Collega Kraken con una chiave di sola lettura. La chiave arriva qui dal
+ * modulo e da qui va solo nel file: alla pagina non torna mai.
+ */
+export async function collegaKraken(fd: FormData): Promise<ActionResult & { importati?: number }> {
+  // Le chiavi di Kraken non hanno spazi: quelli che ci sono vengono dal copia
+  // e incolla, e una chiave con uno spazio in mezzo dà «firma non valida».
+  const chiave = str(fd, "chiave").replace(/\s+/g, "");
+  const segreto = str(fd, "segreto").replace(/\s+/g, "");
+  const contoId = intOrNull(fd, "conto_id");
+  if (!chiave || !segreto) return fail("Servono tutte e due: la chiave API e la chiave privata.");
+  if (!contoId) return fail("Scegli il conto da cui escono i soldi degli acquisti.");
+  if (!/^[A-Za-z0-9+/=]{20,}$/.test(segreto)) {
+    return fail("La chiave privata non sembra intera: copiala di nuovo da Kraken.");
+  }
+
+  try {
+    await collegaKrakenConChiave({ chiave, segreto, contoId });
+    const esito = await importaDaKraken(true);
+    aggiorna();
+    return { ok: true, importati: esito?.importati ?? 0 };
+  } catch (e) {
+    return fail(e instanceof ErroreKraken ? e.message : "Non sono riuscito a parlare con Kraken.");
+  }
+}
+
+export async function scollegaKraken(): Promise<ActionResult> {
+  scollegaKrakenFile();
+  aggiorna();
+  return OK;
+}
+
+export async function controllaKraken(): Promise<
+  ActionResult & { importati?: number; commissioni?: number; saltati?: string[] }
+> {
+  try {
+    const esito = await importaDaKraken(true);
+    if (!esito) return fail("Kraken non è collegato.");
+    aggiorna();
+    return {
+      ok: true,
+      importati: esito.importati,
+      commissioni: esito.commissioni,
+      saltati: esito.saltati,
+    };
+  } catch (e) {
+    return fail(e instanceof ErroreKraken ? e.message : "Non sono riuscito a parlare con Kraken.");
+  }
+}
+
+/* ------------------------------------------------------ sezioni in pausa */
+
+/**
+ * Mette a dormire una parte dell'app, o la risveglia.
+ *
+ * Non cancella niente: i dati restano, il codice resta, cambia solo quello che
+ * si vede. Così una sezione che non serve può sparire senza che la scelta sia
+ * definitiva.
+ */
+export async function cambiaSonnoSezione(
+  nome: string,
+  dormi: boolean,
+): Promise<ActionResult & { dormienti?: string[] }> {
+  const dormienti = cambiaSonno(String(nome), Boolean(dormi));
+  aggiorna();
+  return { ok: true, dormienti };
 }
 
 /* -------------------------------------------------------------- telegram */
@@ -964,17 +1460,28 @@ export async function staccaTelegram(): Promise<ActionResult> {
  * Si salvano subito: Telegram consegna ogni messaggio una volta sola, quindi
  * limitarsi a mostrarli significherebbe perderli se chiudi la pagina.
  */
-export async function sincronizzaTelegram(): Promise<number> {
-  if (!leggiConfig()) return 0;
+/**
+ * Legge i messaggi del bot e dice anche **com'è andata**: il motore ne ha
+ * bisogno per sapere quanto aspettare prima del giro dopo. Con un semplice
+ * numero, «bot scollegato» e «nessun messaggio» si leggevano uguali, e il
+ * ciclo girava a vuoto fino a bloccare l'app.
+ */
+export async function sincronizzaTelegram(
+  attesaSec = 0,
+): Promise<{ nuovi: number; stato: StatoAscolto }> {
+  if (!leggiConfig()) return { nuovi: 0, stato: "spento" };
 
   let spese;
   try {
     // I nomi dei conti servono a capire «35 benzina revolut».
-    spese = await leggiMessaggi(getAccounts().map((a) => ({ id: a.id, name: a.name })));
+    spese = await leggiMessaggi(
+      getAccounts().map((a) => ({ id: a.id, name: a.name })),
+      attesaSec,
+    );
   } catch {
-    return 0; // senza internet la pagina deve aprirsi lo stesso
+    return { nuovi: 0, stato: "errore" };
   }
-  if (spese.length === 0) return 0;
+  if (spese.length === 0) return { nuovi: 0, stato: "ascoltato" };
 
   const ins = getDb().prepare(
     `INSERT OR IGNORE INTO telegram_inbox (id, data, testo, centesimi, descrizione, account_id)
@@ -984,7 +1491,7 @@ export async function sincronizzaTelegram(): Promise<number> {
     ins.run(s.id, s.quando, s.testo, s.centesimi, s.descrizione, s.contoId);
 
   aggiorna();
-  return spese.length;
+  return { nuovi: spese.length, stato: "ascoltato" };
 }
 
 export async function scartaDaTelegram(id: number): Promise<ActionResult> {
@@ -1173,7 +1680,14 @@ export async function createTransfer(fd: FormData): Promise<ActionResult> {
 /** Cancella entrambe le righe: mezzo giroconto non ha senso. */
 export async function deleteTransfer(transferId: number): Promise<ActionResult> {
   if (!Number.isInteger(transferId)) return fail("Giroconto non trovato.");
+  // Si guardano prima: dopo la cancellazione non c'è più modo di sapere se una
+  // delle due righe era attaccata a un movimento della banca.
+  const righe = all<RigaDaRifiutare>(
+    "SELECT bank_ref, date, note, kind, amount_cents FROM transactions WHERE transfer_id = ?",
+    transferId,
+  );
   run("DELETE FROM transactions WHERE transfer_id = ?", transferId);
+  ricordaRifiutato(righe, "cancellato");
   aggiorna();
   return OK;
 }
@@ -1496,6 +2010,55 @@ export async function impostaBudget(
   return { ...OK, impostati };
 }
 
+/**
+ * Abbina una categoria a quella dell'altro verso che descrive la stessa cosa.
+ *
+ * Si scrive da tutt'e due le parti: chi legge non deve sapere da dove è partito
+ * l'abbinamento, e togliendolo da una sparisce da entrambe.
+ */
+export async function abbinaCategorie(
+  categoriaId: number,
+  oppostaId: number | null,
+): Promise<ActionResult> {
+  const a = one<{ id: number; kind: string; opposta_id: number | null }>(
+    "SELECT id, kind, opposta_id FROM categories WHERE id = ?",
+    categoriaId,
+  );
+  if (!a) return fail("Categoria non trovata.");
+
+  const b =
+    oppostaId === null
+      ? null
+      : one<{ id: number; kind: string }>("SELECT id, kind FROM categories WHERE id = ?", oppostaId);
+  if (oppostaId !== null && !b) return fail("L'altra categoria non esiste.");
+  if (!abbinamentoValido(a, b)) {
+    return fail("Si abbinano solo una spesa e un'entrata, e mai una categoria a sé stessa.");
+  }
+
+  const db = getDb();
+  try {
+    db.exec("BEGIN");
+    const scrivi = db.prepare("UPDATE categories SET opposta_id = ? WHERE id = ?");
+    // Il vecchio abbinamento va sciolto da tutt'e due i lati, altrimenti
+    // resterebbe una categoria che punta a una che non la guarda più.
+    const libera = db.prepare("UPDATE categories SET opposta_id = NULL WHERE opposta_id = ? OR id = ?");
+    libera.run(categoriaId, categoriaId);
+    if (a.opposta_id) libera.run(a.opposta_id, a.opposta_id);
+    if (b) {
+      libera.run(b.id, b.id);
+      scrivi.run(b.id, categoriaId);
+      scrivi.run(categoriaId, b.id);
+    }
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    return fail(`Non sono riuscito ad abbinarle: ${e instanceof Error ? e.message : "errore"}`);
+  }
+
+  aggiorna();
+  return OK;
+}
+
 /** «Non adesso»: l'avviso nel Riepilogo sparisce e torna fra un mese. */
 export async function rimandaAvvisoSoldiFermi(): Promise<ActionResult> {
   rimandaAvviso(aggiungiPeriodi(todayIso(), 1, "month"));
@@ -1574,22 +2137,38 @@ export async function saveAccount(fd: FormData): Promise<ActionResult> {
   const opening = num(fd, "opening");
   const openingCents = Number.isFinite(opening) ? toCents(opening) : 0;
 
+  // Facoltativi: servono solo ai conti dove arrivano bonifici da un altro tuo
+  // conto, per riconoscerli come giroconti invece che come spese.
+  const iban = normalizzaIban(str(fd, "iban"));
+  if (iban && !ibanValido(iban)) return fail("L'IBAN non sembra giusto: controllalo.");
+  const parolaScritta = str(fd, "riconosci");
+  const riconosci = normalizzaParola(parolaScritta);
+  if (parolaScritta && !riconosci) {
+    return fail(`La parola da cercare deve avere almeno ${PAROLA_MINIMA} lettere.`);
+  }
+
   if (id) {
     run(
-      "UPDATE accounts SET name = ?, type = ?, color = ?, opening_cents = ? WHERE id = ?",
+      `UPDATE accounts SET name = ?, type = ?, color = ?, opening_cents = ?, iban = ?, riconosci = ?
+        WHERE id = ?`,
       name,
       type,
       color,
       openingCents,
+      iban,
+      riconosci,
       id,
     );
   } else {
     run(
-      "INSERT INTO accounts (name, type, color, opening_cents) VALUES (?, ?, ?, ?)",
+      `INSERT INTO accounts (name, type, color, opening_cents, iban, riconosci)
+       VALUES (?, ?, ?, ?, ?, ?)`,
       name,
       type,
       color,
       openingCents,
+      iban,
+      riconosci,
     );
   }
   aggiorna();
@@ -1733,172 +2312,31 @@ export async function deleteTrade(id: number): Promise<ActionResult> {
 
 /* -------------------------------------------------------------- backup */
 
-type BackupShape = {
-  accounts?: unknown[];
-  categories?: unknown[];
-  transactions?: unknown[];
-  pending_income?: unknown[];
-  recurring?: unknown[];
-  assets?: unknown[];
-  trades?: unknown[];
-};
-
-/** Sostituisce tutti i dati con quelli di un file di backup. */
-export async function importBackup(json: string): Promise<ActionResult> {
-  let data: BackupShape;
+/** Sostituisce i dati con quelli di un file di backup. */
+export async function importBackup(json: string): Promise<ActionResult & { righe?: number }> {
+  let dati: unknown;
   try {
-    data = JSON.parse(json);
+    dati = JSON.parse(json);
   } catch {
     return fail("Il file non è un backup valido (JSON non leggibile).");
   }
-  if (!data || typeof data !== "object" || !Array.isArray(data.transactions)) {
-    return fail("Il file non sembra un backup di questa app.");
-  }
 
-  const db = getDb();
+  let esito;
   try {
-    db.exec("BEGIN");
-    // `pending_income` per prima: rimanda a transactions e categorie.
-    db.exec(
-      "DELETE FROM pending_income; DELETE FROM recurring; DELETE FROM trades; DELETE FROM assets; DELETE FROM transactions; DELETE FROM categories; DELETE FROM accounts; DELETE FROM snapshots;",
-    );
-
-    const insAcc = db.prepare(
-      "INSERT INTO accounts (id, name, type, opening_cents, color, archived) VALUES (?, ?, ?, ?, ?, ?)",
-    );
-    for (const a of (data.accounts ?? []) as Record<string, never>[]) {
-      insAcc.run(
-        Number(a.id),
-        String(a.name ?? "Conto"),
-        String(a.type ?? "bank"),
-        Number(a.opening_cents ?? 0),
-        String(a.color ?? "#6366f1"),
-        Number(a.archived ?? 0),
-      );
-    }
-
-    const insCat = db.prepare(
-      "INSERT INTO categories (id, name, kind, icon, color, budget_cents, archived) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    );
-    for (const c of (data.categories ?? []) as Record<string, never>[]) {
-      insCat.run(
-        Number(c.id),
-        String(c.name ?? "Categoria"),
-        c.kind === "income" ? "income" : "expense",
-        String(c.icon ?? "💸"),
-        String(c.color ?? "#64748b"),
-        c.budget_cents == null ? null : Number(c.budget_cents),
-        Number(c.archived ?? 0),
-      );
-    }
-
-    // I riferimenti vanno riportati tutti: senza `transfer_id` i giroconti
-    // tornerebbero a contare come spese, senza `bank_ref` la banca
-    // riproporrebbe come nuovi movimenti già importati e senza il collegamento
-    // all'investimento il saldo verrebbe nuovamente contato come consumo.
-    const insTx = db.prepare(
-      `INSERT INTO transactions (id, kind, amount_cents, date, category_id, account_id, note,
-                                 recurring_id, transfer_id, bank_ref, investment_trade_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    for (const t of (data.transactions ?? []) as Record<string, never>[]) {
-      insTx.run(
-        Number(t.id),
-        t.kind === "income" ? "income" : "expense",
-        Number(t.amount_cents ?? 0),
-        String(t.date ?? todayIso()),
-        t.category_id == null ? null : Number(t.category_id),
-        t.account_id == null ? null : Number(t.account_id),
-        String(t.note ?? ""),
-        t.recurring_id == null ? null : Number(t.recurring_id),
-        t.transfer_id == null ? null : Number(t.transfer_id),
-        String(t.bank_ref ?? ""),
-        t.investment_trade_id == null ? null : Number(t.investment_trade_id),
-      );
-    }
-
-    const insRic = db.prepare(
-      `INSERT INTO recurring (id, kind, name, amount_cents, every, unit, start_date, count,
-                              end_date, category_id, account_id, note, active)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    for (const r of (data.recurring ?? []) as Record<string, never>[]) {
-      insRic.run(
-        Number(r.id),
-        r.kind === "income" ? "income" : "expense",
-        String(r.name ?? ""),
-        Number(r.amount_cents ?? 0),
-        Number(r.every ?? 1),
-        ["week", "month", "year"].includes(String(r.unit)) ? String(r.unit) : "month",
-        String(r.start_date ?? todayIso()),
-        Number(r.count ?? 0),
-        String(r.end_date ?? ""),
-        r.category_id == null ? null : Number(r.category_id),
-        r.account_id == null ? null : Number(r.account_id),
-        String(r.note ?? ""),
-        Number(r.active ?? 1),
-      );
-    }
-
-    // I backup fatti prima di questa funzione non hanno la chiave: nessun problema.
-    const insPending = db.prepare(
-      `INSERT INTO pending_income
-         (id, who, amount_cents, due_date, note, category_id, account_id, received_at, transaction_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    for (const p of (data.pending_income ?? []) as Record<string, never>[]) {
-      insPending.run(
-        Number(p.id),
-        String(p.who ?? ""),
-        Number(p.amount_cents ?? 0),
-        String(p.due_date ?? ""),
-        String(p.note ?? ""),
-        p.category_id == null ? null : Number(p.category_id),
-        p.account_id == null ? null : Number(p.account_id),
-        p.received_at == null ? null : String(p.received_at),
-        p.transaction_id == null ? null : Number(p.transaction_id),
-      );
-    }
-
-    const insAsset = db.prepare(
-      "INSERT INTO assets (id, kind, provider_id, symbol, name, currency) VALUES (?, ?, ?, ?, ?, ?)",
-    );
-    for (const a of (data.assets ?? []) as Record<string, never>[]) {
-      insAsset.run(
-        Number(a.id),
-        a.kind === "crypto" ? "crypto" : "stock",
-        String(a.provider_id ?? ""),
-        String(a.symbol ?? ""),
-        String(a.name ?? ""),
-        String(a.currency ?? "EUR"),
-      );
-    }
-
-    const insTrade = db.prepare(
-      "INSERT INTO trades (id, asset_id, side, quantity, unit_price, fee, date, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    );
-    for (const t of (data.trades ?? []) as Record<string, never>[]) {
-      insTrade.run(
-        Number(t.id),
-        Number(t.asset_id),
-        t.side === "sell" ? "sell" : "buy",
-        Number(t.quantity ?? 0),
-        Number(t.unit_price ?? 0),
-        Number(t.fee ?? 0),
-        String(t.date ?? todayIso()),
-        String(t.note ?? ""),
-      );
-    }
-
-    db.exec("COMMIT");
+    esito = ripristinaTutto(getDb(), dati);
   } catch (e) {
-    db.exec("ROLLBACK");
-    return fail(`Importazione fallita: ${e instanceof Error ? e.message : "errore sconosciuto"}`);
+    // Non è entrato niente: la transazione è tornata indietro e i dati di
+    // prima sono ancora tutti lì.
+    return fail(
+      `Ripristino non riuscito, i tuoi dati non sono stati toccati: ${
+        e instanceof Error ? e.message : "errore sconosciuto"
+      }`,
+    );
   }
 
   setSetting("last_import", new Date().toISOString());
   aggiorna();
-  return OK;
+  return { ok: true, righe: esito.righe };
 }
 
 /** Cancella tutti i movimenti e gli investimenti, tenendo categorie e conti. */

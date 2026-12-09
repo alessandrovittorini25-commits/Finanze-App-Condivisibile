@@ -1,50 +1,7 @@
 import { all } from "./db";
+import { buildPosition } from "./posizione";
 import { assetKey, getQuotes } from "./prices";
 import type { Asset, Holding, Quote, Trade } from "./types";
-
-/**
- * Calcolo delle posizioni con il metodo del **costo medio ponderato**:
- * a ogni acquisto il prezzo di carico si media, a ogni vendita si realizza
- * l'utile o la perdita sulla quota venduta. È il criterio usato anche dal
- * fisco italiano per i titoli in regime dichiarativo.
- */
-export function buildPosition(trades: Trade[]) {
-  const ordered = [...trades].sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
-
-  let quantity = 0;
-  let costBasis = 0; // costo totale, commissioni incluse
-  let realized = 0;
-
-  for (const t of ordered) {
-    const qty = Math.abs(t.quantity);
-    if (qty <= 0) continue;
-    if (t.side === "buy") {
-      quantity += qty;
-      costBasis += qty * t.unit_price + t.fee;
-    } else {
-      const sold = Math.min(qty, quantity);
-      if (sold <= 0) continue;
-      const avg = quantity > 0 ? costBasis / quantity : 0;
-      const costRemoved = avg * sold;
-      realized += sold * t.unit_price - t.fee - costRemoved;
-      quantity -= sold;
-      costBasis -= costRemoved;
-    }
-  }
-
-  // Sotto una soglia minima consideriamo la posizione chiusa (errori di virgola mobile).
-  if (quantity < 1e-12) {
-    quantity = 0;
-    costBasis = 0;
-  }
-
-  return {
-    quantity,
-    invested: costBasis,
-    avgCost: quantity > 0 ? costBasis / quantity : 0,
-    realized,
-  };
-}
 
 export function makeHolding(asset: Asset, trades: Trade[], quote: Quote | null): Holding {
   const pos = buildPosition(trades);
@@ -55,6 +12,7 @@ export function makeHolding(asset: Asset, trades: Trade[], quote: Quote | null):
     quantity: pos.quantity,
     avgCost: pos.avgCost,
     invested: pos.invested,
+    regalato: pos.regalato,
     realized: pos.realized,
     quote,
     marketValue,
@@ -68,6 +26,8 @@ export type PortfolioSummary = {
   holdings: Holding[];
   /** Capitale investito in tutte le posizioni aperte. */
   invested: number;
+  /** Quanto di quel capitale sono ricompense: regalato, non pagato da te. */
+  regalato: number;
   /** Valore di mercato delle sole posizioni di cui conosciamo il prezzo. */
   marketValue: number;
   /** Utile/perdita: confronta solo le posizioni quotate, per non falsare il conto. */
@@ -100,6 +60,7 @@ export async function getPortfolio(opts: { force?: boolean } = {}): Promise<Port
   );
 
   let invested = 0;
+  let regalato = 0;
   // Il capitale delle sole posizioni quotate: confrontare un valore di mercato
   // parziale con l'investito totale darebbe una perdita inventata.
   let investedQuotate = 0;
@@ -111,6 +72,7 @@ export async function getPortfolio(opts: { force?: boolean } = {}): Promise<Port
 
   for (const h of holdings) {
     invested += h.invested;
+    regalato += h.regalato;
     marketValue += h.marketValue;
     realized += h.realized;
     if (h.quote?.stale) degraded = true;
@@ -137,6 +99,7 @@ export async function getPortfolio(opts: { force?: boolean } = {}): Promise<Port
   return {
     holdings,
     invested,
+    regalato,
     marketValue,
     unrealized,
     unrealizedPct: investedQuotate > 0 ? (unrealized / investedQuotate) * 100 : 0,
@@ -147,3 +110,5 @@ export async function getPortfolio(opts: { force?: boolean } = {}): Promise<Port
     degraded,
   };
 }
+
+export { buildPosition };

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
-import { deleteCategory, restoreCategory, saveCategory } from "@/lib/actions";
+import { abbinaCategorie, deleteCategory, restoreCategory, saveCategory } from "@/lib/actions";
 import { fmtCents } from "@/lib/money";
 import type { Category, Kind } from "@/lib/types";
 import { IconPencil, IconPlus } from "./icons";
@@ -31,12 +31,14 @@ export default function CategoryManager({ categories }: { categories: Category[]
       <Gruppo
         titolo="Categorie di spesa"
         list={attive.filter((c) => c.kind === "expense")}
+        tutte={categories}
         onNew={() => setCreating("expense")}
         onEdit={setEditing}
       />
       <Gruppo
         titolo="Categorie di entrata"
         list={attive.filter((c) => c.kind === "income")}
+        tutte={categories}
         onNew={() => setCreating("income")}
         onEdit={setEditing}
       />
@@ -78,6 +80,7 @@ export default function CategoryManager({ categories }: { categories: Category[]
         <CategoryForm
           initial={editing}
           kind={editing?.kind ?? creating ?? "expense"}
+          categories={categories}
           onDone={() => {
             setEditing(null);
             setCreating(null);
@@ -91,11 +94,13 @@ export default function CategoryManager({ categories }: { categories: Category[]
 function Gruppo({
   titolo,
   list,
+  tutte,
   onNew,
   onEdit,
 }: {
   titolo: string;
   list: Category[];
+  tutte: Category[];
   onNew: () => void;
   onEdit: (c: Category) => void;
 }) {
@@ -105,7 +110,7 @@ function Gruppo({
         action={
           <button
             onClick={onNew}
-            className="flex items-center gap-1 text-[13px] font-semibold text-accent"
+            className="-mr-1 flex items-center gap-1 rounded-lg px-2.5 py-2.5 text-[13px] font-semibold text-accent hover:bg-surface-2"
           >
             <IconPlus className="h-4 w-4" /> Nuova
           </button>
@@ -133,11 +138,16 @@ function Gruppo({
                   Budget mensile {fmtCents(c.budget_cents)}
                 </span>
               ) : null}
+              {c.opposta_id ? (
+                <span className="block truncate text-[12px] text-muted">
+                  ↔ al netto di {tutte.find((x) => x.id === c.opposta_id)?.name ?? "—"}
+                </span>
+              ) : null}
             </span>
             <button
               onClick={() => onEdit(c)}
               aria-label={`Modifica ${c.name}`}
-              className="grid h-8 w-8 place-items-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"
+              className="grid h-10 w-10 place-items-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"
             >
               <IconPencil className="h-[17px] w-[17px]" />
             </button>
@@ -156,14 +166,17 @@ function Gruppo({
 function CategoryForm({
   initial,
   kind,
+  categories,
   onDone,
 }: {
   initial: Category | null;
   kind: Kind;
+  categories: Category[];
   onDone: () => void;
 }) {
   const [icon, setIcon] = useState(initial?.icon ?? (kind === "income" ? "💰" : "🛒"));
   const [color, setColor] = useState(initial?.color ?? "#6366f1");
+  const [opposta, setOpposta] = useState(initial?.opposta_id ? String(initial.opposta_id) : "");
   const [error, setError] = useState<string | null>(null);
   const [pending, start] = useTransition();
 
@@ -177,6 +190,19 @@ function CategoryForm({
       if (!res.ok) {
         setError(res.error ?? "Non è stato possibile salvare.");
         return;
+      }
+      // L'abbinamento si salva a parte: tocca **due** categorie, e scriverlo
+      // dentro il salvataggio della sola categoria modificata lascerebbe
+      // l'altra a puntare nel vuoto.
+      if (initial) {
+        const scelta = opposta ? Number(opposta) : null;
+        if (scelta !== (initial.opposta_id ?? null)) {
+          const r2 = await abbinaCategorie(initial.id, scelta);
+          if (!r2.ok) {
+            setError(r2.error ?? "Categoria salvata, ma l'abbinamento no.");
+            return;
+          }
+        }
       }
       onDone();
     });
@@ -242,6 +268,28 @@ function CategoryForm({
             placeholder="es. 300,00"
             className="field tabular"
           />
+        </Field>
+      )}
+
+      {initial && (
+        <Field
+          label="Leggila al netto di (facoltativo)"
+          hint="Per le attività che vanno e tornano: i soldi prestati agli amici con quelli che rientrano, le spese anticipate con i rimborsi. Nel Riepilogo vedrai il costo vero invece del lordo."
+        >
+          <select
+            value={opposta}
+            onChange={(e) => setOpposta(e.target.value)}
+            className="field"
+          >
+            <option value="">nessuna</option>
+            {categories
+              .filter((x) => x.kind !== kind && !x.archived)
+              .map((x) => (
+                <option key={x.id} value={String(x.id)}>
+                  {x.icon} {x.name}
+                </option>
+              ))}
+          </select>
         </Field>
       )}
 

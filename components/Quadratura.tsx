@@ -1,4 +1,5 @@
 import { fmtCents, fmtDate } from "@/lib/money";
+import { IconChevron } from "./icons";
 
 type Scostamento = {
   conto: string;
@@ -6,6 +7,8 @@ type Scostamento = {
   calcolato: number;
   vero: number;
   differenza: number;
+  inAttesa: number;
+  nonSpiegato: number;
   letto: string;
 };
 
@@ -28,8 +31,9 @@ export default function Quadratura({ scostamenti }: { scostamenti: Scostamento[]
             : `${scostamenti.length} conti non quadrano con la banca`}
         </h2>
         <p className="text-[12.5px] leading-relaxed text-muted">
-          Il saldo che risulta all&apos;app non è quello che dice la banca: c&apos;è un movimento che
-          l&apos;app non ha.
+          Il saldo che risulta all&apos;app non è quello che dice la banca. Finché non torna, i
+          totali che vedi in giro per l&apos;app sono <strong>più alti del vero</strong>: sulle
+          carte ci sono meno soldi di quanti ne risultino qui.
         </p>
       </div>
 
@@ -49,26 +53,55 @@ export default function Quadratura({ scostamenti }: { scostamenti: Scostamento[]
               <span>
                 {s.banca} dice <strong className="tabular">{fmtCents(s.vero)}</strong>
               </span>
+              {s.inAttesa !== 0 && (
+                <span>
+                  di cui <strong className="tabular">{fmtCents(s.inAttesa, { sign: true })}</strong>{" "}
+                  {Math.abs(s.nonSpiegato) < 1
+                    ? "— è tutto lì — da confermare"
+                    : "da confermare"}
+                </span>
+              )}
+              {Math.abs(s.nonSpiegato) >= 1 && s.inAttesa !== 0 && (
+                <span>
+                  senza spiegazione{" "}
+                  <strong className="tabular">{fmtCents(s.nonSpiegato, { sign: true })}</strong>
+                </span>
+              )}
               {s.letto && <span>letto il {fmtDate(s.letto)}</span>}
             </div>
           </li>
         ))}
       </ul>
 
-      <div className="space-y-1.5 border-t px-4 py-2.5 text-[12px] leading-relaxed text-muted">
-        <p>
-          <strong>Il caso più comune: la banca è lenta.</strong> Il pagamento l&apos;ha già scalato
-          dal saldo ma non l&apos;ha ancora pubblicato fra i movimenti — a volte per giorni. Se sai
-          qual è, <strong>scrivilo tu</strong>: quando la banca lo pubblicherà l&apos;app riconoscerà
-          che è lo stesso e ci attaccherà il riferimento, senza contarlo due volte.
-        </p>
-        <p>
-          Se invece è storia più vecchia della data da cui l&apos;app scarica, in{" "}
-          <strong>Impostazioni → Banche</strong> sposta indietro «Prendi i movimenti dal» e premi
-          «Controlla adesso». Se il conto partiva da un saldo iniziale sbagliato, correggi quello
-          nella scheda del conto.
-        </p>
-      </div>
+      {/* Il rimedio si legge una volta sola: sul telefono, sempre aperto,
+          spingeva giù mezza pagina ogni volta per una cosa già saputa. */}
+      <details className="group border-t">
+        <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5 text-[12.5px] font-semibold text-muted hover:text-ink">
+          Cosa fare
+          <IconChevron className="h-4 w-4 transition-transform group-open:rotate-90" />
+        </summary>
+        <div className="space-y-1.5 px-4 pb-2.5 text-[12px] leading-relaxed text-muted">
+          <p>
+            <strong>Prima di tutto: i movimenti in attesa.</strong> Se qui sopra c&apos;è scritto
+            «da confermare», quelli sono la spiegazione: la banca li ha già scalati dalla carta, ma
+            nell&apos;app non sono ancora movimenti. Li trovi in cima a <strong>Movimenti</strong>,
+            e confermandoli il conto torna da solo.
+          </p>
+          <p>
+            <strong>Il caso più comune: la banca è lenta.</strong> Il pagamento l&apos;ha già
+            scalato dal saldo ma non l&apos;ha ancora pubblicato fra i movimenti — a volte per
+            giorni. Se sai qual è, <strong>scrivilo tu</strong>: quando la banca lo pubblicherà
+            l&apos;app riconoscerà che è lo stesso e ci attaccherà il riferimento, senza contarlo
+            due volte.
+          </p>
+          <p>
+            Se invece è storia più vecchia della data da cui l&apos;app scarica, in{" "}
+            <strong>Impostazioni → Banche</strong> sposta indietro «Prendi i movimenti dal» e premi
+            «Controlla adesso». Se il conto partiva da un saldo iniziale sbagliato, correggi quello
+            nella scheda del conto.
+          </p>
+        </div>
+      </details>
     </section>
   );
 }

@@ -1,6 +1,6 @@
 import { all, one, run } from "./db";
 import { lastMonths, parseAmount, toCents } from "./money";
-import { condizioneConsumi } from "./movimenti-patrimoniali";
+import { CONSUMI, condizioneConsumi } from "./movimenti-patrimoniali";
 import type { Account, Category, PendingIncomeRow, TransactionRow } from "./types";
 
 export function getCategories(includeArchived = false): Category[] {
@@ -53,6 +53,29 @@ export function getMovimentiDallaBanca(): MovimentoInArrivo[] {
     sospeso: r.sospeso === 1,
     duplicato: r.duplicato === 1,
   }));
+}
+
+/** Un movimento della banca che hai rifiutato, e che per questo non torna. */
+export type MovimentoRifiutato = {
+  riferimento: string;
+  data: string;
+  descrizione: string;
+  centesimi: number;
+  motivo: string;
+};
+
+/**
+ * L'elenco dei rifiutati, per poterne ripescare uno.
+ *
+ * Senza un posto dove vederli, «non me lo riproporre più» diventerebbe una
+ * decisione irreversibile presa con un tocco, e sbagliarla vorrebbe dire
+ * perdere un movimento senza sapere nemmeno quale.
+ */
+export function getScartati(): MovimentoRifiutato[] {
+  return all<MovimentoRifiutato>(
+    `SELECT riferimento, data, descrizione, centesimi, motivo
+       FROM bank_scartati ORDER BY data DESC, created_at DESC`,
+  );
 }
 
 /** Una spesa scritta al bot di Telegram e non ancora confermata. */
@@ -156,7 +179,12 @@ export type TxFilters = {
   limit?: number;
 };
 
-export function getTransactions(f: TxFilters = {}): TransactionRow[] {
+/**
+ * I filtri di Movimenti, scritti una volta sola: li usano sia l'elenco sia i
+ * totali, così quello che vedi elencato e quello che vedi sommato rispondono
+ * sempre alle stesse domande.
+ */
+function filtriMovimenti(f: TxFilters): { where: string[]; params: unknown[] } {
   const where: string[] = [];
   const params: unknown[] = [];
 
@@ -191,10 +219,47 @@ export function getTransactions(f: TxFilters = {}): TransactionRow[] {
     }
   }
 
+  return { where, params };
+}
+
+export type TotaliMovimenti = { entrate: number; uscite: number; resi: number };
+
+/**
+ * Entrate e uscite di quello che stai guardando in Movimenti, con gli stessi
+ * filtri dell'elenco.
+ *
+ * Prima si sommavano in pagina le righe dell'elenco: senza i resi — un
+ * rimborso collegato restava un'entrata e l'acquisto un'uscita piena, quindi
+ * settembre faceva 3.626,36 € qui e 2.363,32 nel Riepilogo — e solo sulle
+ * prime 1.000 righe, che su «tutti i mesi» prima o poi non bastano. Ora è la
+ * stessa vista di tutte le altre somme.
+ */
+export function getTotaliMovimenti(f: TxFilters = {}): TotaliMovimenti {
+  const { where, params } = filtriMovimenti(f);
+  const r = one<{ entrate: number | null; uscite: number | null; resi: number | null }>(
+    `SELECT SUM(CASE WHEN t.kind = 'income'  THEN t.amount_cents ELSE 0 END) AS entrate,
+            SUM(CASE WHEN t.kind = 'expense' THEN t.amount_cents ELSE 0 END) AS uscite,
+            SUM(CASE WHEN t.kind = 'expense' AND t.amount_cents < 0 THEN -t.amount_cents ELSE 0 END) AS resi
+       FROM ${CONSUMI} t
+       LEFT JOIN categories c ON c.id = t.category_id
+      WHERE ${[condizioneConsumi("t"), ...where].join(" AND ")}`,
+    ...params,
+  );
+  return { entrate: r?.entrate ?? 0, uscite: r?.uscite ?? 0, resi: r?.resi ?? 0 };
+}
+
+export function getTransactions(f: TxFilters = {}): TransactionRow[] {
+  const { where, params } = filtriMovimenti(f);
+
   const sql = `
     SELECT t.*, c.name AS category_name, c.icon AS category_icon, c.color AS category_color,
            a.name AS account_name, it.asset_id AS investment_asset_id,
-           ia.symbol AS investment_symbol
+           ia.symbol AS investment_symbol,
+           it.ricompensa AS investment_ricompensa,
+           -- Quanto di un acquisto è tornato indietro con i resi collegati.
+           COALESCE((SELECT SUM(q.quota) FROM rimborsi_quote q WHERE q.aid = t.id), 0)
+             AS rimborsato_cents,
+           EXISTS (SELECT 1 FROM rimborsi_collegati rc WHERE rc.rimborso_id = t.id) AS rimborso_collegato
       FROM transactions t
       LEFT JOIN categories c ON c.id = t.category_id
       LEFT JOIN accounts   a ON a.id = t.account_id
@@ -214,7 +279,7 @@ export function getMonthTotals(month: string): MonthTotals {
     `SELECT
        SUM(CASE WHEN kind = 'income'  THEN amount_cents ELSE 0 END) AS income,
        SUM(CASE WHEN kind = 'expense' THEN amount_cents ELSE 0 END) AS expense
-     FROM transactions WHERE date LIKE ? AND ${condizioneConsumi()}`,
+     FROM ${CONSUMI} WHERE date LIKE ? AND ${condizioneConsumi()}`,
     `${month}-%`,
   );
   const income = row?.income ?? 0;
@@ -231,7 +296,7 @@ export function getMonthlySeries(n = 6): MonthPoint[] {
     `SELECT substr(date, 1, 7) AS ym,
             SUM(CASE WHEN kind = 'income'  THEN amount_cents ELSE 0 END) AS income,
             SUM(CASE WHEN kind = 'expense' THEN amount_cents ELSE 0 END) AS expense
-       FROM transactions
+       FROM ${CONSUMI}
       WHERE date >= ? AND ${condizioneConsumi()}
       GROUP BY ym`,
     `${months[0]}-01`,
@@ -250,8 +315,12 @@ export type CategorySlice = {
   name: string;
   icon: string;
   color: string;
+  /** La categoria dell'altro verso abbinata a questa, se c'è. */
+  oppostaId: number | null;
   total: number;
   count: number;
+  /** I resi arrivati nel periodo per acquisti di questa categoria, già tolti dal totale. */
+  resi?: number;
 };
 
 export function getCategoryBreakdown(month: string, kind: "income" | "expense"): CategorySlice[] {
@@ -260,9 +329,12 @@ export function getCategoryBreakdown(month: string, kind: "income" | "expense"):
             COALESCE(c.name, 'Senza categoria') AS name,
             COALESCE(c.icon, '❔')             AS icon,
             COALESCE(c.color, '#94a3b8')       AS color,
+            c.opposta_id                       AS oppostaId,
             SUM(t.amount_cents)                AS total,
-            COUNT(*)                           AS count
-       FROM transactions t
+            COUNT(*)                           AS count,
+            -- I resi arrivati questo mese, già tolti dal totale qui sopra.
+            SUM(CASE WHEN t.amount_cents < 0 THEN -t.amount_cents ELSE 0 END) AS resi
+       FROM ${CONSUMI} t
        LEFT JOIN categories c ON c.id = t.category_id
       WHERE t.kind = ? AND ${condizioneConsumi("t")} ${month ? "AND t.date LIKE ?" : ""}
       GROUP BY c.id
@@ -307,6 +379,10 @@ export type Scostamento = {
   calcolato: number;
   vero: number;
   differenza: number;
+  /** Quanto di quella differenza sono movimenti che aspettano la tua conferma. */
+  inAttesa: number;
+  /** Quello che resta e non si spiega: è questo il problema vero. */
+  nonSpiegato: number;
   letto: string;
 };
 
@@ -322,20 +398,44 @@ export function getScostamenti(): Scostamento[] {
     banca: string;
     calcolato: number;
     vero: number;
+    in_attesa: number;
     letto: string;
   }>(
     `SELECT a.name AS conto, bl.banca, ba.saldo_cents AS vero, ba.saldo_il AS letto,
             a.opening_cents + COALESCE((
               SELECT SUM(CASE WHEN t.kind = 'income' THEN t.amount_cents ELSE -t.amount_cents END)
                 FROM transactions t WHERE t.account_id = a.id
-            ), 0) AS calcolato
+            ), 0) AS calcolato,
+            COALESCE((
+              SELECT SUM(bi.centesimi) FROM bank_inbox bi WHERE bi.bank_account_id = ba.id
+            ), 0) AS in_attesa
        FROM bank_accounts ba
        JOIN bank_links bl ON bl.id = ba.link_id
        JOIN accounts a ON a.id = ba.account_id
       WHERE ba.saldo_cents IS NOT NULL AND ba.valuta = 'EUR' AND a.archived = 0`,
   )
-    .map((r) => ({ ...r, differenza: r.vero - r.calcolato }))
-    // Un centesimo di scarto non è una notizia; il resto sì.
+    .map((r) => {
+      const differenza = r.vero - r.calcolato;
+      return {
+        conto: r.conto,
+        banca: r.banca,
+        calcolato: r.calcolato,
+        vero: r.vero,
+        letto: r.letto,
+        differenza,
+        inAttesa: r.in_attesa,
+        // I movimenti in attesa la banca li ha **già** scalati dal saldo, ma
+        // nell'app non sono ancora movimenti: da soli bastano a far risultare
+        // un conto «non quadrato», e confermandoli il conto torna. Quello che
+        // resta togliendoli è invece roba che non si spiega, e va distinta.
+        nonSpiegato: differenza - r.in_attesa,
+      };
+    })
+    // Si segnala lo scarto **intero**, non solo la parte che non si spiega.
+    // Averlo nascosto perché «sono i movimenti in attesa» è stato un errore:
+    // finché non li confermi quei soldi sono usciti dalla carta e non dall'app,
+    // quindi i totali che vedi sono più alti del vero. Sapere da cosa dipende
+    // serve; non vederlo più, no. La spiegazione sta nei campi qui sotto.
     .filter((r) => Math.abs(r.differenza) >= 1)
     .sort((a, b) => Math.abs(b.differenza) - Math.abs(a.differenza));
 }
@@ -458,7 +558,7 @@ export function getBudgets(month: string): BudgetRiga[] {
             COALESCE(SUM(t.amount_cents), 0) AS total,
             COUNT(t.id) AS count
        FROM categories c
-       LEFT JOIN transactions t
+       LEFT JOIN ${CONSUMI} t
               ON t.category_id = c.id
              AND t.kind = 'expense'
              AND t.date LIKE ?

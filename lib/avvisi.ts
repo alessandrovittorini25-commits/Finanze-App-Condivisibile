@@ -1,7 +1,10 @@
-import { getSetting, one, setSetting } from "./db";
+import { all, getSetting, one, setSetting } from "./db";
 import { getSoldiFermi } from "./liquidita";
-import { currentMonth, fmtCents, todayIso } from "./money";
+import { currentMonth, fmtCents, fmtDate, todayIso } from "./money";
+import { type Permesso, permessiInScadenza } from "./scadenze";
 import { getBudgets, getScostamenti } from "./queries";
+import { type Detto, daRipetere } from "./promemoria";
+import { dorme } from "./dormienti";
 import { leggiConfig, scrivi } from "./telegram";
 
 /**
@@ -9,13 +12,13 @@ import { leggiConfig, scrivi } from "./telegram";
  *
  * La regola che conta è **non diventare rumore**: un bot che scrive tutti i
  * giorni la stessa cosa smette di essere letto dopo tre giorni, e allora tanto
- * vale non averlo. Quindi ogni tipo di avviso parte al massimo una volta al
- * giorno, e solo se la situazione è cambiata da quando l'ha già detta.
+ * vale non averlo. Quindi un avviso parte quando la situazione **cambia**; se
+ * resta identica torna una volta a settimana, per non farla dimenticare.
  */
 
 const CHIAVE = "avvisi_mandati";
 
-type Registro = Record<string, string>;
+type Registro = Record<string, Detto | string>;
 
 function registro(): Registro {
   try {
@@ -26,19 +29,13 @@ function registro(): Registro {
   }
 }
 
-/**
- * Un avviso passa se non l'abbiamo già detto **con lo stesso contenuto** oggi.
- *
- * La firma include i numeri, non solo il tipo: se i movimenti in attesa passano
- * da 2 a 5 vale la pena dirlo di nuovo, se restano 2 no.
- */
 function daDire(tipo: string, firma: string): boolean {
-  return registro()[tipo] !== `${todayIso()}·${firma}`;
+  return daRipetere(registro()[tipo], firma, todayIso());
 }
 
 function segna(tipo: string, firma: string) {
   const r = registro();
-  r[tipo] = `${todayIso()}·${firma}`;
+  r[tipo] = { firma, il: todayIso() };
   setSetting(CHIAVE, JSON.stringify(r));
 }
 
@@ -49,16 +46,29 @@ export function avvisiDaMandare(): Avviso[] {
   const fuori: Avviso[] = [];
 
   /* --- movimenti che aspettano una tua decisione --- */
-  const attesa =
-    one<{ n: number }>("SELECT COUNT(*) AS n FROM bank_inbox")?.n ?? 0;
+  const inArrivo = one<{ n: number; totale: number }>(
+    "SELECT COUNT(*) AS n, COALESCE(SUM(centesimi), 0) AS totale FROM bank_inbox",
+  );
+  const attesa = inArrivo?.n ?? 0;
   if (attesa > 0) {
     fuori.push({
       tipo: "attesa",
-      firma: String(attesa),
-      testo:
+      // Anche il totale, non solo quanti sono: un sospeso che la banca rivede
+      // mentre aspetta — 262,44 € diventati 119,49 € — cambia la cifra senza
+      // cambiare il conteggio, e quello vale un avviso.
+      firma: `${attesa}·${Math.round((inArrivo?.totale ?? 0) / 100)}`,
+      testo: [
         attesa === 1
           ? "C'è 1 movimento della banca che aspetta una tua conferma."
           : `Ci sono ${attesa} movimenti della banca che aspettano una tua conferma.`,
+        // Il numero da solo non diceva la cosa importante: quei soldi la carta
+        // li ha già persi, l'app no, quindi i totali sono più alti del vero.
+        inArrivo && inArrivo.totale < 0
+          ? `Finché restano lì, l'app mostra ${fmtCents(-inArrivo.totale)} più di quanti ce ne siano davvero sulle carte.`
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" "),
     });
   }
 
@@ -77,14 +87,26 @@ export function avvisiDaMandare(): Avviso[] {
   }
 
   /* --- conti che non tornano col saldo vero della banca --- */
-  const storti = getScostamenti();
+  // Lo scarto spiegato dai movimenti in attesa lo racconta già l'avviso qui
+  // sopra, con la cifra: ripeterlo sarebbe il rumore che questi avvisi evitano.
+  // Qui resta quello che non si spiega, che è un problema di altra natura.
+  const storti = getScostamenti().filter((s) => Math.abs(s.nonSpiegato) >= 1);
   if (storti.length > 0) {
-    const righe = storti.map(
-      (s) => `· ${s.conto}: l'app dice ${fmtCents(s.calcolato)}, la banca ${fmtCents(s.vero)}`,
-    );
+    const righe = storti.map((s) => {
+      const base = `· ${s.conto}: l'app dice ${fmtCents(s.calcolato)}, la banca ${fmtCents(s.vero)}`;
+      // Senza questo pezzo l'avviso dava la colpa a un movimento mancante
+      // mentre i movimenti erano in elenco ad aspettare un tocco.
+      return s.inAttesa === 0
+        ? `${base} — ${fmtCents(s.nonSpiegato, { sign: true })} senza spiegazione`
+        : `${base} — di cui ${fmtCents(s.inAttesa, { sign: true })} in attesa di conferma, ` +
+          `restano ${fmtCents(s.nonSpiegato, { sign: true })} senza spiegazione`;
+    });
     fuori.push({
       tipo: "quadratura",
-      firma: storti.map((s) => `${s.conto}:${s.differenza}`).join("|"),
+      // A scaglioni da 10 €, non al centesimo: uno scarto che si sposta di
+      // qualche euro è lo stesso problema di ieri, non una notizia nuova.
+      firma: storti.map((s) => `${s.conto}:${Math.round(s.nonSpiegato / 1_000)}`).join("|"),
+      // riga sotto: il testo spiega che la parte in attesa è già contata
       testo: [
         storti.length === 1 ? "Un conto non quadra:" : `${storti.length} conti non quadrano:`,
         ...righe,
@@ -93,10 +115,43 @@ export function avvisiDaMandare(): Avviso[] {
     });
   }
 
+  /* --- il permesso di leggere una banca sta per scadere --- */
+  // Scaduto quello, l'app smette di vedere i movimenti di quel conto: meglio
+  // saperlo prima, quando rinnovarlo è un minuto.
+  const scadenze = permessiInScadenza(
+    all<Permesso>(
+      `SELECT bl.banca AS banca, bl.valido_fino AS validoFino
+         FROM bank_links bl
+        WHERE EXISTS (SELECT 1 FROM bank_accounts ba WHERE ba.link_id = bl.id AND ba.account_id IS NOT NULL)`,
+    ),
+    todayIso(),
+  );
+  if (scadenze.length > 0) {
+    fuori.push({
+      tipo: "permessi",
+      // Scaduto o no cambia la firma: «scade fra poco» e «è scaduto» sono due
+      // notizie diverse, e la seconda va detta anche se la prima è partita ieri.
+      firma: scadenze.map((s) => `${s.banca}:${s.validoFino}:${s.giorni < 0 ? "x" : "s"}`).join("|"),
+      testo: [
+        "Il permesso di leggere i conti sta per scadere:",
+        ...scadenze.map((s) =>
+          s.giorni < 0
+            ? `· ${s.banca}: scaduto il ${fmtDate(s.validoFino, true)}, i movimenti non arrivano più`
+            : s.giorni === 0
+              ? `· ${s.banca}: scade oggi`
+              : `· ${s.banca}: scade il ${fmtDate(s.validoFino, true)}, fra ${s.giorni} ${s.giorni === 1 ? "giorno" : "giorni"}`,
+        ),
+        "Per rinnovarlo: Impostazioni → Banche → collega di nuovo la stessa banca. I movimenti già registrati restano dove sono.",
+      ].join("\n"),
+    });
+  }
+
   /* --- il fondo emergenze è sceso sotto quello che hai deciso --- */
   const soldi = getSoldiFermi();
   const liquidita = soldi.liquiditaCents - soldi.esclusiCents;
-  if (soldi.cuscinettoCents > 0 && liquidita < soldi.cuscinettoCents) {
+  // Il fondo emergenze vive nel riquadro del riparto: in pausa quello, tace anche
+  // l'avviso. Una sezione messa via non deve continuare a farsi sentire.
+  if (!dorme("allocazione") && soldi.cuscinettoCents > 0 && liquidita < soldi.cuscinettoCents) {
     const manca = soldi.cuscinettoCents - liquidita;
     fuori.push({
       tipo: "fondo",
@@ -109,7 +164,11 @@ export function avvisiDaMandare(): Avviso[] {
   }
 
   /* --- budget del mese sforati --- */
-  const sforati = getBudgets(currentMonth()).filter((b) => b.total > b.budget);
+  // Una sezione in pausa non deve parlare su Telegram: sarebbe l'unica parte
+  // dell'app che continua a farsi sentire dopo che l'hai messa via.
+  const sforati = dorme("budget")
+    ? []
+    : getBudgets(currentMonth()).filter((b) => b.total > b.budget);
   if (sforati.length > 0) {
     const righe = sforati.map(
       (b) => `· ${b.name}: ${fmtCents(b.total)} su ${fmtCents(b.budget)}`,

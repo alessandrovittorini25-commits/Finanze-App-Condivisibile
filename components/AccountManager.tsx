@@ -24,7 +24,7 @@ export default function AccountManager({ accounts }: { accounts: AccountBalance[
         action={
           <button
             onClick={() => setCreating(true)}
-            className="flex items-center gap-1 text-[13px] font-semibold text-accent"
+            className="-mr-1 flex items-center gap-1 rounded-lg px-2.5 py-2.5 text-[13px] font-semibold text-accent hover:bg-surface-2"
           >
             <IconPlus className="h-4 w-4" /> Nuovo
           </button>
@@ -61,7 +61,7 @@ export default function AccountManager({ accounts }: { accounts: AccountBalance[
             <button
               onClick={() => setEditing(a)}
               aria-label={`Modifica ${a.name}`}
-              className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"
+              className="grid h-10 w-10 shrink-0 place-items-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"
             >
               <IconPencil className="h-[17px] w-[17px]" />
             </button>
@@ -179,6 +179,46 @@ function AccountForm({
           ))}
         </div>
       </div>
+
+      {/* Chiuso di partenza: serve a pochi conti, e a quelli serve tanto. Aperto
+          da solo se è già compilato, così chi l'ha configurato lo ritrova. */}
+      <details open={Boolean(initial?.iban || initial?.riconosci)} className="group rounded-xl border">
+        <summary className="cursor-pointer list-none px-3.5 py-3 text-[13px] font-semibold">
+          I bonifici verso questo conto
+          <span className="block text-[12px] font-normal leading-relaxed text-muted">
+            Per conti come Kraken: i soldi ci arrivano con un bonifico intestato a te, e senza
+            questo l&apos;app li prende per una spesa.
+          </span>
+        </summary>
+        <div className="space-y-3 px-3.5 pb-3.5">
+          <Field
+            label="IBAN su cui ricevi i bonifici"
+            hint="Quello che il conto ti dà per depositare. Le banche che lo dichiarano (Revolut sì) vengono riconosciute da sole."
+          >
+            <input
+              name="iban"
+              defaultValue={initial?.iban ?? ""}
+              placeholder="es. DE10 2022 0800 …"
+              autoComplete="off"
+              spellCheck={false}
+              className="field font-mono !text-[13px] uppercase"
+            />
+          </Field>
+          <Field
+            label="Parola da scrivere nella causale"
+            hint="Per le banche che l'IBAN del destinatario non lo dicono (Buddybank). Scrivila nella causale di ogni bonifico, e quel bonifico diventa un giroconto da solo."
+          >
+            <input
+              name="riconosci"
+              defaultValue={initial?.riconosci ?? ""}
+              placeholder="es. kraken"
+              autoComplete="off"
+              spellCheck={false}
+              className="field"
+            />
+          </Field>
+        </div>
+      </details>
 
       <FormError>{error}</FormError>
 

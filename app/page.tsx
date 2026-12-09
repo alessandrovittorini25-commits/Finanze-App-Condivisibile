@@ -3,11 +3,13 @@ import { Suspense } from "react";
 import AddTransaction from "@/components/AddTransaction";
 import AvvisoSoldiFermi from "@/components/AvvisoSoldiFermi";
 import ProponiBudget from "@/components/ProponiBudget";
+import { dorme } from "@/lib/dormienti";
 import { CashflowChart, CategoryDonut, LineArea } from "@/components/Charts";
 import Quadratura from "@/components/Quadratura";
 import TransactionList from "@/components/TransactionList";
 import { Empty, SectionTitle, Stat } from "@/components/ui";
 import { IconChevron } from "@/components/icons";
+import { uniscoAccoppiate } from "@/lib/accoppiate";
 import { proteggi } from "@/lib/blocco";
 import { avvisoDaMostrare, getSoldiFermi, spesaMediaMensile } from "@/lib/liquidita";
 import { currentMonth, fmtCents, fmtEur, fmtPct, monthLabel, todayIso } from "@/lib/money";
@@ -42,7 +44,16 @@ export default async function Dashboard() {
   const liquidity = getLiquidityCents();
   const totals = getMonthTotals(month);
   const series = getMonthlySeries(6);
-  const spesePerCategoria = getCategoryBreakdown(month, "expense");
+  // Le categorie abbinate si leggono al netto: un'uscita da sola mostrerebbe
+  // il lordo, con quello che rientra parcheggiato in un'altra categoria.
+  const usciteDelMese = getCategoryBreakdown(month, "expense");
+  const { nette: spesePerCategoria } = uniscoAccoppiate(
+    usciteDelMese,
+    getCategoryBreakdown(month, "income"),
+  );
+  // Quanto è tornato dai resi, per categoria: è già tolto dal netto, ma va
+  // detto, altrimenti un mese con un grosso reso sembra un mese senza spese.
+  const resiPerCategoria = new Map(usciteDelMese.map((c) => [c.id, c.resi ?? 0]));
   const ultimi = getTransactions({ limit: 6 });
   const categories = getCategories();
   const accounts = getAccounts();
@@ -180,7 +191,9 @@ export default async function Dashboard() {
         )}
       </section>
 
-      {avvisaSoldiFermi && (
+      {/* È l'invito della sezione Obbligazioni: se l'hai messa in pausa, tace
+          anche qui. Mandarti a una pagina che hai spento sarebbe solo rumore. */}
+      {avvisaSoldiFermi && !dorme("obbligazioni") && (
         <AvvisoSoldiFermi
           investibileCents={soldiFermi.investibileCents}
           guadagnoAnnoCents={stimaAnnuale(soldiFermi.investibileCents, soldiFermi.piano)}
@@ -209,11 +222,11 @@ export default async function Dashboard() {
         per trovarli bisognava sapere che c'erano. Finché non ne hai nemmeno uno,
         il riquadro li propone partendo da quanto spendi davvero.
       */}
-      {budgets.length === 0 && daProporre.length > 0 && (
+      {!dorme("budget") && budgets.length === 0 && daProporre.length > 0 && (
         <ProponiBudget categorie={daProporre} mesi={mesiDiSpesa} />
       )}
 
-      {budgets.length > 0 && (
+      {!dorme("budget") && budgets.length > 0 && (
         <section>
           <SectionTitle
             action={
@@ -292,23 +305,63 @@ export default async function Dashboard() {
             <Empty icon="📊" title="Nessuna spesa questo mese" />
           ) : (
             <>
-              <CategoryDonut slices={spesePerCategoria} />
+              <CategoryDonut
+                slices={spesePerCategoria.map((c) => ({
+                  id: c.id,
+                  name: c.nome,
+                  icon: c.icon,
+                  color: c.color,
+                  oppostaId: null,
+                  // Una fetta non può essere negativa: se in un mese è rientrato
+                  // più di quanto è uscito, quella voce semplicemente non
+                  // occupa spazio nella ciambella.
+                  total: Math.max(0, c.netto),
+                  count: c.movimenti,
+                }))}
+              />
               <ul className="mt-3 space-y-1.5">
-                {spesePerCategoria.slice(0, 5).map((c) => {
-                  const pct = totals.expense > 0 ? (c.total / totals.expense) * 100 : 0;
+                {/* Le cinque più grosse, più quelle andate sotto zero: un mese
+                    in cui tornano tanti resi di acquisti vecchi ha una voce
+                    negativa che, ordinata, finirebbe in fondo e non si vedrebbe. */}
+                {[
+                  ...spesePerCategoria.slice(0, 5),
+                  ...spesePerCategoria.slice(5).filter((c) => c.netto < 0),
+                ].map((c) => {
+                  const pct = totals.expense > 0 ? (c.netto / totals.expense) * 100 : 0;
                   return (
-                    <li key={c.id ?? "none"} className="flex items-center gap-2.5 text-[13.5px]">
-                      <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-full"
-                        style={{ background: c.color }}
-                      />
-                      <span className="truncate">
-                        {c.icon} {c.name}
-                      </span>
-                      <span className="ml-auto shrink-0 text-muted">{Math.round(pct)}%</span>
-                      <span className="tabular w-24 shrink-0 text-right font-semibold">
-                        {fmtCents(c.total)}
-                      </span>
+                    <li key={c.id ?? "none"} className="text-[13.5px]">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ background: c.color }}
+                        />
+                        <span className="truncate">
+                          {c.icon} {c.nome}
+                        </span>
+                        {/* Una percentuale negativa non vuol dire niente: la
+                            voce è sotto zero perché sono tornati dei resi. */}
+                        <span className="ml-auto shrink-0 text-muted">
+                          {c.netto > 0 ? `${Math.round(pct)}%` : ""}
+                        </span>
+                        <span className="tabular w-24 shrink-0 text-right font-semibold">
+                          {fmtCents(c.netto)}
+                        </span>
+                      </div>
+                      {c.accoppiata && (
+                        <div className="pl-[22px] text-[11.5px] text-muted">
+                          {fmtCents(c.uscito)} usciti, {fmtCents(c.rientrato)} rientrati da{" "}
+                          {c.nomeOpposta}
+                        </div>
+                      )}
+                      {(resiPerCategoria.get(c.id) ?? 0) > 0 && (
+                        <div className="pl-[22px] text-[11.5px] text-muted">
+                          {c.netto < 0
+                            ? `sotto zero: ${fmtCents(
+                                resiPerCategoria.get(c.id) ?? 0,
+                              )} di resi, più di quanto hai speso qui`
+                            : `già tolti ${fmtCents(resiPerCategoria.get(c.id) ?? 0)} di resi`}
+                        </div>
+                      )}
                     </li>
                   );
                 })}

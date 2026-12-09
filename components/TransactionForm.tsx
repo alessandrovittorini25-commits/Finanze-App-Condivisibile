@@ -21,6 +21,7 @@ export default function TransactionForm({
 }) {
   const [kind, setKind] = useState<Kind>(initial?.kind ?? defaultKind);
   const [categoryId, setCategoryId] = useState<number | null>(initial?.category_id ?? null);
+  const [bloccato, setBloccato] = useState(initial?.bloccato === 1);
   const [error, setError] = useState<string | null>(null);
   const [pending, start] = useTransition();
   const formRef = useRef<HTMLFormElement>(null);
@@ -31,6 +32,7 @@ export default function TransactionForm({
     setError(null);
     fd.set("kind", kind);
     fd.set("category_id", categoryId ? String(categoryId) : "");
+    fd.set("bloccato", bloccato ? "1" : "0");
     start(async () => {
       const res = initial ? await updateTransaction(fd) : await createTransaction(fd);
       if (!res.ok) {
@@ -158,6 +160,43 @@ export default function TransactionForm({
           className="field"
         />
       </Field>
+
+      {/* Solo per i movimenti che vengono dalla banca: sugli altri non ci sarebbe
+          nessuno da cui difenderli. */}
+      {initial?.bank_ref ? (
+        <button
+          type="button"
+          onClick={() => setBloccato(!bloccato)}
+          aria-pressed={bloccato}
+          className="w-full rounded-xl border px-3.5 py-3 text-left transition-colors"
+          style={
+            bloccato
+              ? {
+                  borderColor: "var(--accent)",
+                  background: "color-mix(in srgb, var(--accent) 10%, transparent)",
+                }
+              : undefined
+          }
+        >
+          <span className="flex items-start gap-2.5">
+            <span className="mt-0.5 text-[15px]" aria-hidden>
+              {bloccato ? "🔒" : "🔓"}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-[13.5px] font-semibold">
+                {bloccato
+                  ? "Importo e data sono tuoi: la banca non li tocca"
+                  : "Tieni importo e data come li scrivi tu"}
+              </span>
+              <span className="mt-0.5 block text-[12px] leading-relaxed text-muted">
+                {bloccato
+                  ? "Anche se la banca li rivede, qui resta quello che hai scritto. Tocca di nuovo per rimettere la banca al comando."
+                  : "Di solito, se la banca rivede un addebito, l’app si allinea a lei — è così che un carrello da 238,98 € è diventato 29,99 € da solo. Accendilo quando sai tu come stanno le cose."}
+              </span>
+            </span>
+          </span>
+        </button>
+      ) : null}
 
       <FormError>{error}</FormError>
 

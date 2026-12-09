@@ -5,11 +5,11 @@ import MovimentiFilters from "@/components/MovimentiFilters";
 import MovimentiDallaBanca, { ControlloBanche } from "@/components/MovimentiDallaBanca";
 import PendingIncomes from "@/components/PendingIncomes";
 import Ricorrenti from "@/components/Ricorrenti";
+import { dorme } from "@/lib/dormienti";
 import SpeseDaTelegram from "@/components/SpeseDaTelegram";
 import TransactionList from "@/components/TransactionList";
 import { proteggi } from "@/lib/blocco";
 import { currentMonth, fmtCents } from "@/lib/money";
-import { eConsumo } from "@/lib/movimenti-patrimoniali";
 import {
   getAccounts,
   getCategories,
@@ -17,6 +17,7 @@ import {
   getPendingIncomes,
   getReceivedIncomes,
   getSpeseDaTelegram,
+  getTotaliMovimenti,
   getTransactions,
 } from "@/lib/queries";
 import { applicaRicorrenze, getRicorrenze } from "@/lib/ricorrenze";
@@ -61,21 +62,19 @@ export default async function Movimenti({
   const ricevuti = getReceivedIncomes(10);
   const daTelegram = getSpeseDaTelegram();
   const dallaBanca = getMovimentiDallaBanca();
-  const transactions = getTransactions({
+  const filtri = {
     month: mese,
     kind: tipo,
     categoryId: Number.isInteger(categoria) ? categoria : null,
     accountId: Number.isInteger(conto) ? conto : null,
     search: sp.cerca ?? "",
-    limit: 1000,
-  });
+  } as const;
+  const transactions = getTransactions({ ...filtri, limit: 1000 });
 
-  const entrate = transactions
-    .filter((t) => t.kind === "income" && eConsumo(t))
-    .reduce((s, t) => s + t.amount_cents, 0);
-  const uscite = transactions
-    .filter((t) => t.kind === "expense" && eConsumo(t))
-    .reduce((s, t) => s + t.amount_cents, 0);
+  // Dal database e non sommando l'elenco qui sotto: è la stessa regola del
+  // Riepilogo — resi compresi, giroconti e investimenti esclusi — e non si
+  // ferma alle prime mille righe.
+  const { entrate, uscite, resi } = getTotaliMovimenti(filtri);
 
   return (
     <div className="space-y-5">
@@ -113,7 +112,9 @@ export default async function Movimenti({
       />
 
       {/* Stanno fuori dai filtri: né le attese né le regole appartengono a un mese. */}
-      <Ricorrenti regole={ricorrenti} categories={categories} accounts={accounts} />
+      {!dorme("ricorrenze") && (
+        <Ricorrenti regole={ricorrenti} categories={categories} accounts={accounts} />
+      )}
 
       <PendingIncomes
         pending={inAttesa}
@@ -138,6 +139,13 @@ export default async function Movimenti({
             Uscite
           </div>
           <div className="tabular mt-0.5 text-[16px] font-bold down">{fmtCents(uscite)}</div>
+          {/* Le righe dell'elenco mostrano gli acquisti interi: senza questo,
+              chi le somma a occhio non capisce perché il totale è più basso. */}
+          {resi > 0 && (
+            <div className="mt-0.5 text-[11px] leading-tight text-muted">
+              già tolti {fmtCents(resi)} di resi
+            </div>
+          )}
         </div>
         <div className="card px-3 py-2.5">
           <div className="text-[11.5px] font-semibold uppercase tracking-wide text-muted">

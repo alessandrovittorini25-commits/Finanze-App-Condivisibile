@@ -1,6 +1,6 @@
 import { all, getSetting, one, setSetting } from "./db";
 import { currentMonth, lastMonths, todayIso } from "./money";
-import { condizioneConsumi } from "./movimenti-patrimoniali";
+import { CONSUMI, condizioneConsumi } from "./movimenti-patrimoniali";
 import { calcolaDisponibilita, normalizzaPiano, type Piano } from "./obbligazioni";
 import { getAccountBalances, getLiquidityCents } from "./queries";
 
@@ -75,7 +75,7 @@ export function spesaMediaMensile(): { cents: number; mesi: number; corto: boole
   // una spesa segnata in avanti non è un mese vissuto e falserebbe la media.
   const righe = all<{ ym: string; tot: number }>(
     `SELECT substr(date, 1, 7) AS ym, SUM(amount_cents) AS tot
-       FROM transactions
+       FROM ${CONSUMI}
       WHERE kind = 'expense' AND ${condizioneConsumi()} AND date >= ? AND date < ?
       GROUP BY ym`,
     `${finestra[0]}-01`,
@@ -87,7 +87,7 @@ export function spesaMediaMensile(): { cents: number; mesi: number; corto: boole
     // una media provvisoria che nessuna, purché si dica che è provvisoria.
     const inCorso =
       one<{ tot: number | null }>(
-        `SELECT SUM(amount_cents) AS tot FROM transactions
+        `SELECT SUM(amount_cents) AS tot FROM ${CONSUMI}
           WHERE kind = 'expense' AND ${condizioneConsumi()} AND date LIKE ?`,
         `${corrente}-%`,
       )?.tot ?? 0;

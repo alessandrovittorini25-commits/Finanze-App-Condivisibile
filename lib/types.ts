@@ -9,6 +9,10 @@ export type Account = {
   opening_cents: number;
   color: string;
   archived: number;
+  /** Se un bonifico va a questo IBAN, è un giroconto verso questo conto. */
+  iban: string;
+  /** Idem se nella causale c'è questa parola — per le banche che l'IBAN non lo dicono. */
+  riconosci: string;
   created_at: string;
 };
 
@@ -19,6 +23,8 @@ export type Category = {
   icon: string;
   color: string;
   budget_cents: number | null;
+  /** La categoria dell'altro verso che descrive la stessa attività. */
+  opposta_id: number | null;
   archived: number;
 };
 
@@ -36,6 +42,10 @@ export type Transaction = {
   transfer_id: number | null;
   /** Acquisto che ha generato questa uscita di liquidità. */
   investment_trade_id: number | null;
+  /** Il riferimento della banca, se il movimento viene da lì. Vuoto se l'hai scritto tu. */
+  bank_ref: string;
+  /** A 1 la banca non lo tocca più: importo e data sono quelli che hai messo tu. */
+  bloccato: number;
   created_at: string;
 };
 
@@ -46,6 +56,12 @@ export type TransactionRow = Transaction & {
   account_name: string | null;
   investment_asset_id: number | null;
   investment_symbol: string | null;
+  /** 1 se l'investimento è una ricompensa ricevuta, non un acquisto tuo. */
+  investment_ricompensa?: number | null;
+  /** Quanto di questo acquisto ti è stato rimborsato. Zero se niente. */
+  rimborsato_cents: number;
+  /** 1 se questa entrata è il rimborso di un acquisto, già collegato. */
+  rimborso_collegato: number;
 };
 
 /** Ogni quanto si ripete un pagamento ricorrente. */
@@ -133,6 +149,8 @@ export type Trade = {
   note: string;
   /** 1 se l'uscita non è una cessione fiscale (spostamenti e loro commissioni). */
   escluso_fisco: number;
+  /** 1 se è un regalo ricevuto (una ricompensa), non comprato coi tuoi soldi. */
+  ricompensa?: number;
   created_at: string;
 };
 
@@ -163,6 +181,8 @@ export type Holding = {
   avgCost: number;
   /** Capitale attualmente investito: quantità × prezzo medio di carico. */
   invested: number;
+  /** Quanto di quel capitale viene da ricompense, non dai tuoi soldi. */
+  regalato: number;
   /** Utile o perdita già incassato con le vendite. */
   realized: number;
   quote: Quote | null;

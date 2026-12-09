@@ -58,3 +58,13 @@ test("applica una denylist personale passata soltanto durante la pubblicazione",
   );
   assert.deepEqual(problemi.map((p) => p.type), ["termine-personale"]);
 });
+
+test("l'IBAN di esempio delle guide passa, un IBAN qualunque no", () => {
+  const esempio = "IT60X0542811101000000123456";
+  const altro = "IT" + "48X0306909606100000063019";
+  assert.deepEqual(problemiPrivacy([{ path: "a.ts", content: esempio }]), []);
+  assert.deepEqual(
+    problemiPrivacy([{ path: "b.ts", content: `${esempio} ${altro}` }]).map((p) => p.type),
+    ["iban"],
+  );
+});

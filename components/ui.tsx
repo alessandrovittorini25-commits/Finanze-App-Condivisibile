@@ -52,7 +52,7 @@ export function Modal({
           <button
             onClick={onClose}
             aria-label="Chiudi"
-            className="grid h-8 w-8 place-items-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"
+            className="grid h-10 w-10 place-items-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"
           >
             <IconClose className="h-[18px] w-[18px]" />
           </button>
@@ -172,7 +172,7 @@ export function DeleteButton({
         onClick={click}
         disabled={busy}
         aria-label={label}
-        className="grid h-8 w-8 place-items-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-[var(--down)]"
+        className="grid h-10 w-10 place-items-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-[var(--down)]"
       >
         <IconTrash className="h-[17px] w-[17px]" />
       </button>

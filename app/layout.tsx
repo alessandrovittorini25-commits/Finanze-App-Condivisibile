@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { BottomNav, MobileHeader, Sidebar } from "@/components/Nav";
+import { leggiDormienti } from "@/lib/dormienti";
 import SchermataBlocco from "@/components/SchermataBlocco";
 import SchermoPrivato from "@/components/SchermoPrivato";
 import { sbloccato } from "@/lib/blocco";
@@ -47,6 +48,9 @@ export default async function RootLayout({ children }: Readonly<{ children: Reac
   // Il controllo sta qui e non in un middleware: quello gira su un runtime
   // che non può aprire il database, e il PIN sta nel database.
   const aperto = await sbloccato();
+  // Si legge solo a schermo aperto: a PIN chiuso non c'è barra da disegnare, e
+  // il database non va toccato prima di sapere chi sta guardando.
+  const dormienti = aperto ? leggiDormienti() : [];
 
   return (
     <html
@@ -68,14 +72,17 @@ export default async function RootLayout({ children }: Readonly<{ children: Reac
               pulsante «Tocca per mostrare» resta fuori, altrimenti sarebbe
               sfocato anche lui. */}
           <div id="contenuto" className="min-h-dvh">
-            <Sidebar />
+            <Sidebar dormienti={dormienti} />
             <div className="flex min-h-dvh flex-col md:pl-60">
               <MobileHeader />
-              <main className="mx-auto w-full max-w-5xl flex-1 px-4 pb-28 pt-4 md:px-8 md:pb-12 md:pt-8">
+              {/* `pb-36` sul telefono: sotto ci sono la barra di navigazione **e** il
+              pulsante «+», che insieme occupano più dei 112px di prima e
+              coprivano l'ultima riga di ogni elenco. */}
+            <main className="mx-auto w-full max-w-5xl flex-1 px-4 pb-36 pt-4 md:px-8 md:pb-12 md:pt-8">
                 {children}
               </main>
             </div>
-            <BottomNav />
+            <BottomNav dormienti={dormienti} />
           </div>
           <SchermoPrivato />
         </body>

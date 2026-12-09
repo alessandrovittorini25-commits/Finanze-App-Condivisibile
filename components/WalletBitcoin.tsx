@@ -18,19 +18,25 @@ export default function WalletBitcoin({
   wallets,
   prezzoBtc,
   registrati,
+  suExchange = 0,
   movimentiRegistrati,
 }: {
   wallets: WalletConMovimenti[];
   prezzoBtc: number | null;
   /** Quantità di BTC che risulta dalle operazioni inserite. */
   registrati: number;
+  /** BTC che stanno ancora su Kraken: tuoi, ma non sulla blockchain dei tuoi indirizzi. */
+  suExchange?: number;
   /** Data e quantità di ogni operazione BTC già in archivio. */
   movimentiRegistrati: Array<{ data: string; btc: number }>;
 }) {
   const [aperto, setAperto] = useState(false);
 
   const leggibili = wallets.filter((w) => w.btc !== null);
-  const totale = leggibili.reduce((s, w) => s + (w.btc ?? 0), 0);
+  const suiTuoi = leggibili.reduce((s, w) => s + (w.btc ?? 0), 0);
+  // Quello che si confronta con le operazioni è **tutto** quello che hai, anche
+  // la parte ancora su Kraken: comprata davvero, solo non ancora spostata.
+  const totale = suiTuoi + suExchange;
   const differenza = totale - registrati;
   const quadra = Math.abs(differenza) < 1e-8;
 
@@ -81,9 +87,19 @@ export default function WalletBitcoin({
           >
             {quadra ? (
               <p className="text-[13px] leading-relaxed">
-                <strong className="up">I conti tornano.</strong> Sulla blockchain ci sono{" "}
-                {fmtQty(totale)} BTC, esattamente quelli che risultano dalle operazioni che hai
-                inserito.
+                <strong className="up">I conti tornano.</strong>{" "}
+                {suExchange > 0 ? (
+                  <>
+                    Sui tuoi indirizzi ci sono {fmtQty(suiTuoi)} BTC e su Kraken{" "}
+                    {fmtQty(suExchange)}: insieme fanno {fmtQty(totale)}, esattamente quelli che
+                    risultano dalle operazioni che hai inserito.
+                  </>
+                ) : (
+                  <>
+                    Sulla blockchain ci sono {fmtQty(totale)} BTC, esattamente quelli che
+                    risultano dalle operazioni che hai inserito.
+                  </>
+                )}
               </p>
             ) : (
               <>
@@ -91,8 +107,9 @@ export default function WalletBitcoin({
                   <strong className="down">
                     Differenza di {fmtQty(Math.abs(differenza))} BTC.
                   </strong>{" "}
-                  Gli indirizzi che hai aggiunto ne hanno {fmtQty(totale)}, le operazioni inserite
-                  ne dicono {fmtQty(registrati)}.
+                  {suExchange > 0
+                    ? `Gli indirizzi che hai aggiunto ne hanno ${fmtQty(suiTuoi)} e Kraken ${fmtQty(suExchange)}, in tutto ${fmtQty(totale)}; le operazioni inserite ne dicono ${fmtQty(registrati)}.`
+                    : `Gli indirizzi che hai aggiunto ne hanno ${fmtQty(totale)}, le operazioni inserite ne dicono ${fmtQty(registrati)}.`}
                 </p>
                 {/* Il caso più frequente non è un errore nei dati: è che manchi
                     un indirizzo. I wallet ne usano più d'uno per lo stesso conto. */}

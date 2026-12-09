@@ -5,6 +5,7 @@ import {
   PROVA_MINIMA,
   type Candidato,
   giudica,
+  movimentiSpezzati,
   rivisto,
   separa,
   sicuro,
@@ -160,7 +161,7 @@ test("oltre la tolleranza non si abbina più", () => {
 });
 
 test("due spese identiche nella stessa settimana: non si sceglie", () => {
-  // Due Betsson da 20 € sono due scommesse diverse. Abbinare quella sbagliata
+  // Due Esselunga da 20 € sono due spese diverse. Abbinare quella sbagliata
   // è peggio che lasciar decidere lui.
   const due = aMano([
     [1, 2000, "2026-08-11"],
@@ -205,12 +206,12 @@ test("separa tiene da parte quelli da guardare senza perderne nessuno", () => {
   assert.equal(automatici.length + daVedere.length, righe.length, "non se ne perde nessuno");
 });
 
-test("i movimenti di esempio finiscono dalla parte giusta", () => {
-  // Esempi: quello che deve passare e quello che no.
+test("descrizioni reali finiscono dalla parte giusta", () => {
+  // Presi da un estratto conto vero, con i nomi cambiati: quello che deve passare e quello che no.
   const casi: Array<[string, boolean]> = [
-    ["Betsson · MARIO ROSSI", true],
+    ["Esselunga · MARIO ROSSI BIANCHI", true],
     ["Camping Cigno Bianco", true],
-    ["Aspitroma Ovest · MARIO ROSSI", false],
+    ["Aspitroma Ovest · MARIO ROSSI BIANCHI", false],
     ["INSTANT TRANSFER · Data accredito: 11/08/2026", false],
     ["Sito Davide", false],
     ["tabaccaio", false],
@@ -227,4 +228,163 @@ test("i movimenti di esempio finiscono dalla parte giusta", () => {
     });
     assert.equal(esito, atteso, `«${descrizione}» doveva ${atteso ? "passare" : "restare in attesa"}`);
   }
+});
+
+/* ------------------------------- la banca spezza un acquisto in più righe */
+
+/** L'acquisto vero del 15 ottobre: 4 quote SWDA a 130 €, pagate su Fineco. */
+const ACQUISTO = { id: 296, kind: "expense", amount_cents: 52000, date: "2026-10-15" };
+
+/** Come le scrive Fineco: prefisso identico, quantità diversa in coda. */
+const titoli = (quote: string) =>
+  `Compravendita Titoli Ishs Cr Wd Usd-Ac Qta/Val.nom. ${quote},000000`;
+
+test("due addebiti che sommano al tuo movimento sono quel movimento", () => {
+  // Il caso vero: Fineco ha pubblicato l'acquisto da 520 € come 130 + 390.
+  const spezzati = movimentiSpezzati(
+    [
+      { riferimento: "a", centesimi: -13000, data: "2026-10-19", descrizione: titoli("1") },
+      { riferimento: "b", centesimi: -39000, data: "2026-10-19", descrizione: titoli("3") },
+    ],
+    [ACQUISTO],
+  );
+  assert.equal(spezzati.length, 1);
+  assert.equal(spezzati[0].id, 296);
+  assert.deepEqual(spezzati[0].riferimenti.sort(), ["a", "b"]);
+});
+
+test("tre pezzi vanno, quattro no: oltre si somma per caso", () => {
+  const tre = [
+    { riferimento: "a", centesimi: -20000, data: "2026-10-16", descrizione: titoli("1") },
+    { riferimento: "b", centesimi: -20000, data: "2026-10-16", descrizione: titoli("3") },
+    { riferimento: "c", centesimi: -12000, data: "2026-10-16", descrizione: titoli("2") },
+  ];
+  assert.equal(movimentiSpezzati(tre, [ACQUISTO]).length, 1);
+
+  const quattro = [
+    ...tre.map((p) => ({ ...p, centesimi: -13000 })),
+    { riferimento: "d", centesimi: -13000, data: "2026-10-16", descrizione: titoli("2") },
+  ];
+  assert.equal(movimentiSpezzati(quattro, [ACQUISTO]).length, 0);
+});
+
+test("la somma deve tornare esatta, al centesimo", () => {
+  const quasi = [
+    { riferimento: "a", centesimi: -13000, data: "2026-10-19", descrizione: titoli("1") },
+    { riferimento: "b", centesimi: -38999, data: "2026-10-19", descrizione: titoli("3") },
+  ];
+  assert.deepEqual(movimentiSpezzati(quasi, [ACQUISTO]), []);
+});
+
+test("fuori tolleranza non si abbina", () => {
+  const giorni = GIORNI_TOLLERANZA + 1;
+  const tardi = new Date(Date.parse("2026-10-15T00:00:00Z") + giorni * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+  const righe = [
+    { riferimento: "a", centesimi: -13000, data: tardi, descrizione: titoli("1") },
+    { riferimento: "b", centesimi: -39000, data: tardi, descrizione: titoli("3") },
+  ];
+  assert.deepEqual(movimentiSpezzati(righe, [ACQUISTO]), []);
+});
+
+test("entrate e uscite non si mescolano", () => {
+  // 390 in uscita e 130 in entrata non fanno un'uscita da 520.
+  const righe = [
+    { riferimento: "a", centesimi: -39000, data: "2026-10-19", descrizione: titoli("1") },
+    { riferimento: "b", centesimi: 13000, data: "2026-10-19", descrizione: titoli("3") },
+  ];
+  assert.deepEqual(movimentiSpezzati(righe, [ACQUISTO]), []);
+});
+
+test("una riga sola non è un movimento spezzato", () => {
+  // Quel caso lo copre `stessoMovimento`: qui non deve passare, altrimenti lo
+  // stesso abbinamento verrebbe fatto due volte da due regole diverse.
+  const righe = [{ riferimento: "a", centesimi: -52000, data: "2026-10-19", descrizione: titoli("1") }];
+  assert.deepEqual(movimentiSpezzati(righe, [ACQUISTO]), []);
+  assert.equal(stessoMovimento(righe[0], [ACQUISTO]), 296);
+});
+
+test("un movimento spiegabile in due modi resta da guardare a te", () => {
+  // 520 = 130 + 390, ma anche 260 + 260: quale sia l'acquisto non lo sappiamo.
+  const righe = [
+    { riferimento: "a", centesimi: -13000, data: "2026-10-19", descrizione: titoli("1") },
+    { riferimento: "b", centesimi: -39000, data: "2026-10-19", descrizione: titoli("3") },
+    { riferimento: "c", centesimi: -26000, data: "2026-10-19", descrizione: titoli("2") },
+    { riferimento: "d", centesimi: -26000, data: "2026-10-19", descrizione: titoli("2") },
+  ];
+  assert.deepEqual(movimentiSpezzati(righe, [ACQUISTO]), []);
+});
+
+test("la stessa riga non può servire a due movimenti", () => {
+  const righe = [
+    { riferimento: "a", centesimi: -13000, data: "2026-10-19", descrizione: titoli("1") },
+    { riferimento: "b", centesimi: -39000, data: "2026-10-19", descrizione: titoli("3") },
+  ];
+  const due = [ACQUISTO, { id: 297, kind: "expense", amount_cents: 52000, date: "2026-10-16" }];
+  assert.deepEqual(movimentiSpezzati(righe, due), []);
+});
+
+test("due acquisti spezzati distinti si abbinano entrambi", () => {
+  // Gruppi che non si toccano: nessun dubbio da sciogliere, quindi passano.
+  const righe = [
+    { riferimento: "a", centesimi: -13000, data: "2026-10-19", descrizione: titoli("1") },
+    { riferimento: "b", centesimi: -39000, data: "2026-10-19", descrizione: titoli("3") },
+    { riferimento: "c", centesimi: -10000, data: "2026-10-02", descrizione: titoli("2") },
+    { riferimento: "d", centesimi: -5000, data: "2026-10-02", descrizione: titoli("2") },
+  ];
+  const due = [ACQUISTO, { id: 300, kind: "expense", amount_cents: 15000, date: "2026-10-01" }];
+  const spezzati = movimentiSpezzati(righe, due);
+  assert.equal(spezzati.length, 2);
+  assert.deepEqual(spezzati.map((x) => x.id).sort(), [296, 300]);
+});
+
+test("i movimenti già attaccati alla banca non c'entrano", () => {
+  // `aMano` contiene solo i tuoi, senza riferimento: se gli si passasse anche
+  // quelli già abbinati, un acquisto verrebbe spiegato due volte.
+  assert.deepEqual(movimentiSpezzati([], [ACQUISTO]), []);
+});
+
+test("pezzi con date diverse non sono lo stesso movimento", () => {
+  // La banca pubblica insieme i pezzi di un unico addebito: due date diverse
+  // vogliono dire due cose diverse che per caso fanno quella cifra.
+  const righe = [
+    { riferimento: "a", centesimi: -13000, data: "2026-10-19", descrizione: titoli("1") },
+    { riferimento: "b", centesimi: -39000, data: "2026-10-16", descrizione: titoli("3") },
+  ];
+  assert.deepEqual(movimentiSpezzati(righe, [ACQUISTO]), []);
+});
+
+test("due spese che non si somigliano restano due spese", () => {
+  // È il falso positivo da evitare: la somma torna, ma un Amazon e un bar non
+  // sono i pezzi di niente. Senza questo controllo l'app li nasconderebbe.
+  const righe = [
+    {
+      riferimento: "a",
+      centesimi: -13000,
+      data: "2026-10-19",
+      descrizione: "amazon.it · LUCA VERDI",
+    },
+    {
+      riferimento: "b",
+      centesimi: -39000,
+      data: "2026-10-19",
+      descrizione: "Packlink - Auctane Sl · LUCA VERDI",
+    },
+  ];
+  assert.deepEqual(movimentiSpezzati(righe, [ACQUISTO]), []);
+});
+
+test("due addebiti uguali dello stesso negozio tornerebbero: per questo la regola non li vede mai", () => {
+  // Due Esselunga da 20 € lo stesso giorno, con una tua spesa da 40 € lì
+  // accanto: la somma torna e le descrizioni sono identiche, quindi la regola
+  // da sola abboccherebbe. È il motivo per cui `sincronizzaBanche` le passa
+  // **solo** i movimenti nati da un acquisto in Investimenti: una spesa
+  // scritta a mano non le arriva nemmeno.
+  const righe = [
+    { riferimento: "a", centesimi: -2000, data: "2026-10-19", descrizione: "Esselunga Spa" },
+    { riferimento: "b", centesimi: -2000, data: "2026-10-19", descrizione: "Esselunga Spa" },
+  ];
+  const mio = { id: 400, kind: "expense", amount_cents: 4000, date: "2026-10-19" };
+  assert.equal(movimentiSpezzati(righe, [mio]).length, 1);
 });

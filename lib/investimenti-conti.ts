@@ -1,5 +1,4 @@
 import type { DatabaseSync } from "node:sqlite";
-import { movimentiCompatibili } from "./autoconferma.ts";
 import { toCents } from "./money.ts";
 import type { Side } from "./types.ts";
 
@@ -54,113 +53,6 @@ function atomica<T>(db: DatabaseSync, work: () => T): T {
     }
     throw error;
   }
-}
-
-type AddebitoConfermato = {
-  id: number;
-  kind: string;
-  amount_cents: number;
-  date: string;
-};
-
-type AddebitoInbox = {
-  riferimento: string;
-  data: string;
-  centesimi: number;
-  descrizione: string;
-  categoria_id: number | null;
-};
-
-function riconciliaAddebitoEsistente(
-  db: DatabaseSync,
-  tradeId: number,
-  accountId: number,
-  amountCents: number,
-  tradeDate: string,
-  note: string,
-): boolean {
-  const riferimentoAcquisto = { centesimi: -amountCents, data: tradeDate };
-  const confermati = movimentiCompatibili(
-    riferimentoAcquisto,
-    db
-      .prepare(
-        `SELECT id, kind, amount_cents, date
-           FROM transactions
-          WHERE account_id = ?
-            AND bank_ref <> ''
-            AND investment_trade_id IS NULL
-            AND transfer_id IS NULL
-            AND recurring_id IS NULL`,
-      )
-      .all(accountId) as AddebitoConfermato[],
-  );
-
-  const inbox = db
-    .prepare(
-      `SELECT bi.riferimento, bi.data, bi.centesimi, bi.descrizione, bi.categoria_id
-         FROM bank_inbox bi
-         JOIN bank_accounts ba ON ba.id = bi.bank_account_id
-        WHERE ba.account_id = ?
-          AND bi.centesimi < 0
-          AND bi.sospeso = 0`,
-    )
-    .all(accountId) as AddebitoInbox[];
-  const inboxCompatibili = movimentiCompatibili(
-    riferimentoAcquisto,
-    inbox.map((riga, id) => ({
-      id,
-      kind: "expense",
-      amount_cents: Math.abs(riga.centesimi),
-      date: riga.data,
-    })),
-  ).map((riga) => inbox[riga.id]);
-
-  if (confermati.length + inboxCompatibili.length !== 1) {
-    // Dopo aver registrato il trade, queste righe somigliano a un doppione:
-    // restano visibili, ma l'autoconferma non può trasformarle in una seconda uscita.
-    const segnaDoppio = db.prepare("UPDATE bank_inbox SET duplicato = 1 WHERE riferimento = ?");
-    for (const riga of inboxCompatibili) segnaDoppio.run(riga.riferimento);
-    return false;
-  }
-
-  if (confermati.length === 1) {
-    db.prepare(
-      `UPDATE transactions
-          SET investment_trade_id = ?
-        WHERE id = ? AND investment_trade_id IS NULL`,
-    ).run(tradeId, confermati[0].id);
-    return true;
-  }
-
-  const candidato = inboxCompatibili[0];
-  db.prepare(
-    `INSERT INTO transactions
-       (kind, amount_cents, date, category_id, account_id, note, recurring_id,
-        transfer_id, bank_ref, investment_trade_id)
-     VALUES ('expense', ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
-  ).run(
-    Math.abs(candidato.centesimi),
-    candidato.data,
-    candidato.categoria_id,
-    accountId,
-    candidato.descrizione.slice(0, 300) || note,
-    candidato.riferimento,
-    tradeId,
-  );
-  db.prepare("DELETE FROM bank_inbox WHERE riferimento = ?").run(candidato.riferimento);
-  return true;
-}
-
-function scollegaOEliminaMovimento(db: DatabaseSync, tradeId: number): void {
-  db.prepare(
-    `UPDATE transactions
-        SET investment_trade_id = NULL
-      WHERE investment_trade_id = ? AND bank_ref <> ''`,
-  ).run(tradeId);
-  db.prepare(
-    `DELETE FROM transactions
-      WHERE investment_trade_id = ? AND bank_ref = ''`,
-  ).run(tradeId);
 }
 
 export function salvaOperazioneInvestimento(
@@ -218,25 +110,6 @@ export function salvaOperazioneInvestimento(
     }
 
     if (input.side === "buy" && input.accountId !== null) {
-      const amountCents = controvaloreAcquistoCents(input.quantity, input.unitPrice, input.fee);
-      const note = `Acquisto ${asset.symbol}`;
-      const movimentoEsistente = db
-        .prepare("SELECT id FROM transactions WHERE investment_trade_id = ?")
-        .get(tradeId);
-      if (
-        !movimentoEsistente &&
-        riconciliaAddebitoEsistente(
-          db,
-          tradeId,
-          input.accountId,
-          amountCents,
-          input.date,
-          note,
-        )
-      ) {
-        return tradeId;
-      }
-
       db.prepare(
         `INSERT INTO transactions
            (kind, amount_cents, date, category_id, account_id, note, recurring_id,
@@ -246,26 +119,20 @@ export function salvaOperazioneInvestimento(
            kind = 'expense',
            amount_cents = excluded.amount_cents,
            date = excluded.date,
-           category_id = CASE
-             WHEN transactions.bank_ref <> '' THEN transactions.category_id
-             ELSE NULL
-           END,
+           category_id = NULL,
            account_id = excluded.account_id,
-           note = CASE
-             WHEN transactions.bank_ref <> '' THEN transactions.note
-             ELSE excluded.note
-           END,
+           note = excluded.note,
            recurring_id = NULL,
            transfer_id = NULL`,
       ).run(
-        amountCents,
+        controvaloreAcquistoCents(input.quantity, input.unitPrice, input.fee),
         input.date,
         input.accountId,
-        note,
+        `Acquisto ${asset.symbol}`,
         tradeId,
       );
     } else {
-      scollegaOEliminaMovimento(db, tradeId);
+      db.prepare("DELETE FROM transactions WHERE investment_trade_id = ?").run(tradeId);
     }
 
     return tradeId;
@@ -274,7 +141,7 @@ export function salvaOperazioneInvestimento(
 
 export function eliminaOperazioneInvestimento(db: DatabaseSync, tradeId: number): void {
   atomica(db, () => {
-    scollegaOEliminaMovimento(db, tradeId);
+    db.prepare("DELETE FROM transactions WHERE investment_trade_id = ?").run(tradeId);
     const result = db.prepare("DELETE FROM trades WHERE id = ?").run(tradeId);
     if (result.changes !== 1) throw new Error("Operazione non trovata.");
   });
@@ -283,15 +150,8 @@ export function eliminaOperazioneInvestimento(db: DatabaseSync, tradeId: number)
 export function eliminaTitoloConMovimenti(db: DatabaseSync, assetId: number): void {
   atomica(db, () => {
     db.prepare(
-      `UPDATE transactions
-          SET investment_trade_id = NULL
-        WHERE bank_ref <> ''
-          AND investment_trade_id IN (SELECT id FROM trades WHERE asset_id = ?)`,
-    ).run(assetId);
-    db.prepare(
       `DELETE FROM transactions
-        WHERE bank_ref = ''
-          AND investment_trade_id IN (SELECT id FROM trades WHERE asset_id = ?)`,
+        WHERE investment_trade_id IN (SELECT id FROM trades WHERE asset_id = ?)`,
     ).run(assetId);
     const result = db.prepare("DELETE FROM assets WHERE id = ?").run(assetId);
     if (result.changes !== 1) throw new Error("Titolo non trovato.");

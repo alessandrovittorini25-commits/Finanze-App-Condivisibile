@@ -20,7 +20,9 @@ export default function BackupPanel({ dbPath }: { dbPath: string }) {
         setError(res.error ?? "Importazione fallita.");
         return;
       }
-      setMessage("Backup importato: i dati precedenti sono stati sostituiti.");
+      setMessage(
+        `Backup ripristinato: ${(res.righe ?? 0).toLocaleString("it-IT")} righe rimesse al loro posto.`,
+      );
       if (fileRef.current) fileRef.current.value = "";
     });
   }
@@ -33,8 +35,10 @@ export default function BackupPanel({ dbPath }: { dbPath: string }) {
         <div>
           <p className="text-[13.5px] font-semibold">Scarica una copia</p>
           <p className="mb-2.5 text-[12.5px] text-muted">
-            Il backup JSON contiene tutto e serve per ripristinare. Il CSV serve per aprire i
-            movimenti con Excel o Numbers.
+            Il backup JSON contiene tutto il database — movimenti, investimenti, resi collegati,
+            regole imparate, wallet, impostazioni — e serve per ripristinare. Le chiavi di
+            Kraken, di Telegram e della banca non ci sono: restano nei loro file su questo Mac.
+            Il CSV serve per aprire i movimenti con Excel o Numbers.
           </p>
           <div className="flex flex-wrap gap-2">
             <a href="/api/backup" download className="btn btn-ghost">

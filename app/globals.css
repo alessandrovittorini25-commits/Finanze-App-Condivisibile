@@ -92,6 +92,10 @@ html.privato #contenuto {
 
 .field {
   width: 100%;
+  /* 44px è la soglia sotto la quale il pollice sbaglia: su un telefono
+     un campo basso si manca e si finisce per toccare quello accanto.
+     Il font a 1rem invece serve a iOS, che sotto i 16px zooma la pagina. */
+  min-height: 2.75rem;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 0.75rem;

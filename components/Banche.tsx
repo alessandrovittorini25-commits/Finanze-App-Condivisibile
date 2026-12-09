@@ -8,10 +8,13 @@ import {
   collegaBanca,
   completaCollegamento,
   impostaDal,
+  ripescaScartato,
   scollegaBanca,
   sincronizzaBanche,
 } from "@/lib/actions";
-import { fmtDate } from "@/lib/money";
+import { fmtCents, fmtDate, todayIso } from "@/lib/money";
+import { permessiInScadenza } from "@/lib/scadenze";
+import type { MovimentoRifiutato } from "@/lib/queries";
 import { IconPlus, IconRefresh } from "./icons";
 import { DeleteButton, Empty, FormError, Modal } from "./ui";
 
@@ -34,6 +37,7 @@ type ContoCollegato = {
 type Props = {
   conti: ContoCollegato[];
   contiApp: Array<{ id: number; name: string }>;
+  scartati: MovimentoRifiutato[];
   stato: {
     configurato: boolean;
     attiva?: boolean;
@@ -49,7 +53,7 @@ type Props = {
  * permesso è di sola lettura, l'accesso lo fai sul sito della banca e scade
  * da solo dopo qualche mese.
  */
-export default function Banche({ conti, contiApp, stato }: Props) {
+export default function Banche({ conti, contiApp, scartati, stato }: Props) {
   const [collega, setCollega] = useState(false);
   const [errore, setErrore] = useState<string | null>(null);
   const [esito, setEsito] = useState<string | null>(null);
@@ -181,6 +185,7 @@ export default function Banche({ conti, contiApp, stato }: Props) {
                           : "Mai controllato finora"}
                         {c.validoFino && ` · permesso valido fino al ${fmtDate(c.validoFino)}`}
                       </p>
+                      <AvvisoScadenza banca={c.banca} validoFino={c.validoFino} />
                     </>
                   )}
                 </li>
@@ -247,6 +252,8 @@ export default function Banche({ conti, contiApp, stato }: Props) {
             sopra serve a non aspettare il turno.
           </p>
 
+          <Rifiutati righe={scartati} />
+
           <p className="border-t px-4 py-2.5 text-[12px] leading-relaxed text-muted">
             Il collegamento passa da Enable Banking, l&apos;intermediario autorizzato che parla con
             le banche. Le credenziali della banca non passano mai dall&apos;app: le digiti sul sito
@@ -261,6 +268,75 @@ export default function Banche({ conti, contiApp, stato }: Props) {
       </Modal>
 
     </section>
+  );
+}
+
+/* --------------------------------------------------------------- rifiutati */
+
+/**
+ * I movimenti della banca che hai buttato via, e il modo per tornare indietro.
+ *
+ * Prima cancellare un movimento arrivato dalla banca non bastava: al controllo
+ * dopo tornava, perché l'app riconosceva i già visti solo guardando i
+ * movimenti registrati — cancellato quello, per lei era nuovo. Adesso resta
+ * fuori per sempre, e proprio per questo deve esserci un elenco: una scelta
+ * definitiva fatta con un tocco va poter essere disfatta.
+ */
+function Rifiutati({ righe }: { righe: MovimentoRifiutato[] }) {
+  const [pending, start] = useTransition();
+  if (righe.length === 0) return null;
+
+  return (
+    <details className="group border-t">
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-2.5 text-[12.5px] font-semibold text-muted hover:text-ink">
+        <span>
+          {righe.length === 1
+            ? "Un movimento rifiutato"
+            : `${righe.length} movimenti rifiutati`}
+        </span>
+        <span className="text-[11.5px] font-normal">apri</span>
+      </summary>
+
+      <div className="px-4 pb-3">
+        <p className="text-[12px] leading-relaxed text-muted">
+          Questi la banca li ha mandati e non entrano nei conti: o li hai tolti tu, o sono i
+          pezzi di un acquisto che avevi già registrato — un acquisto di titoli da 520 € che la
+          banca pubblica come 130 + 390, e che registrandoli conteresti due volte. Non te li
+          riproporrà più, nemmeno registrandoli da sola. Se è uno che invece ti serve, rimettilo
+          in attesa: torna al prossimo controllo.
+        </p>
+
+        <ul className="mt-2 divide-y rounded-xl border">
+          {righe.map((r) => (
+            <li key={r.riferimento} className="flex items-center gap-3 px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[13px] font-medium">
+                  {r.descrizione || "senza descrizione"}
+                </p>
+                <p className="text-[11.5px] text-muted">
+                  {fmtDate(r.data)} ·{" "}
+                  {r.motivo === "già contato"
+                    ? "pezzo di un acquisto che avevi già registrato tu"
+                    : r.motivo === "scartato"
+                      ? "scartato dall’elenco"
+                      : "cancellato da Movimenti"}
+                </p>
+              </div>
+              <span className="tabular shrink-0 text-[13px] font-semibold">
+                {fmtCents(r.centesimi, { sign: true })}
+              </span>
+              <button
+                onClick={() => start(async () => void (await ripescaScartato(r.riferimento)))}
+                disabled={pending}
+                className="btn btn-ghost shrink-0 px-2.5 py-1 text-[12px]"
+              >
+                Rimetti in attesa
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </details>
   );
 }
 
@@ -512,5 +588,22 @@ function FormCollega({ onDone }: { onDone: () => void }) {
         </ul>
       )}
     </div>
+  );
+}
+
+/** In rosso quando il permesso della banca scade fra poco o è già scaduto. */
+function AvvisoScadenza({ banca, validoFino }: { banca: string; validoFino: string }) {
+  const s = permessiInScadenza([{ banca, validoFino }], todayIso())[0];
+  if (!s) return null;
+  return (
+    <p className="mt-1 text-[11.5px] font-medium text-accent">
+      {s.giorni < 0
+        ? "Permesso scaduto: i movimenti di questo conto non arrivano più."
+        : s.giorni === 0
+          ? "Il permesso scade oggi."
+          : `Il permesso scade fra ${s.giorni} ${s.giorni === 1 ? "giorno" : "giorni"}.`}{" "}
+      Rinnovalo collegando di nuovo {banca} qui sopra: i movimenti già registrati restano dove
+      sono.
+    </p>
   );
 }
